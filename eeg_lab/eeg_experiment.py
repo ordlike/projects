@@ -640,6 +640,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.resize(720, 360)
         self.screen = None
         self.capture = None
+        self.session_video = None
         self.player = None
         self.clip_id = None
         self.state = 'idle'
@@ -692,6 +693,15 @@ class ExperimentDialog(QtWidgets.QDialog):
         form.addWidget(self.speed_label, 7, 0)
         form.addWidget(self.rehearsal_speed, 7, 1)
 
+        self.record_camera = QtWidgets.QCheckBox('Record participant camera')
+        self.camera_index = QtWidgets.QSpinBox()
+        self.camera_index.setRange(0, 15)
+        self.camera_index.setPrefix('Camera ')
+        self.camera_index.setToolTip('Camera 0 is the default. Change the index to select another device.')
+        self.record_camera.toggled.connect(self.update_source)
+        form.addWidget(self.record_camera, 8, 0, 1, 2)
+        form.addWidget(self.camera_index, 8, 2)
+
         self.video_form = QtWidgets.QGroupBox('Video files & timing')
         self.video_grid = QtWidgets.QGridLayout(self.video_form)
         self.video_grid.setColumnStretch(1, 1)
@@ -719,6 +729,9 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.analysis_button = QtWidgets.QPushButton('Analyze session', clicked=self.analyze)
         self.analysis_button.setEnabled(False)
         actions.addWidget(self.analysis_button)
+        self.output_button = QtWidgets.QPushButton('Open session folder', clicked=self.open_output)
+        self.output_button.setEnabled(False)
+        actions.addWidget(self.output_button)
         actions.addStretch()
         layout.addLayout(actions)
         layout.addStretch()
@@ -745,6 +758,9 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.fields['serial'].setEnabled(mode == 'unicorn')
         self.speed_label.setVisible(mode == 'synthetic')
         self.rehearsal_speed.setVisible(mode == 'synthetic')
+        camera_enabled = self.record_camera.isChecked()
+        self.camera_index.setEnabled(camera_enabled)
+        self.rehearsal_speed.setEnabled(not camera_enabled)
         if self.state != 'idle' or self.result is not None:
             return
         hints = {
@@ -752,7 +768,10 @@ class ExperimentDialog(QtWidgets.QDialog):
             'unicorn': 'Pair the headset before starting. Press Esc during the experiment to stop and save.',
             'synthetic': 'No headset is required. Video files always play at 1×.',
         }
-        self.status.setText(hints[mode])
+        hint = hints[mode]
+        if camera_enabled:
+            hint += '\nCamera recording runs at 1× and saves a synchronized review.'
+        self.status.setText(hint)
 
     def update_video_form(self):
         selected = self.task_mode.currentText()
@@ -801,6 +820,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         values = {key: field.text().strip() for key, field in self.fields.items()}
         task = self.task_mode.currentText()
         mode = self.mode.currentData()
+        camera_enabled = self.record_camera.isChecked()
         seed = random.SystemRandom().randrange(2**32)
         try:
             video = float(values['video']) if task == INTERACTIVE else 0
@@ -821,12 +841,14 @@ class ExperimentDialog(QtWidgets.QDialog):
                 clips = {i: self.optional_file(self.clips_inputs[i][0]) for i in relevant}
                 if any(clips.values()) and timeline is None:
                     raise ValueError('Select a condition timeline CSV for video playback. Save a template to get started.')
+            if camera_enabled:
+                from .session_video import SessionVideo
             base = Path(values['folder']).expanduser()
             base.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime('EEG_%Y%m%d_%H%M%S_')
             folder = Path(tempfile.mkdtemp(prefix=stamp, dir=base))
             journal = (folder / 'events.csv').open('w', newline='', encoding='utf-8')
-        except (OSError, TypeError, AttributeError, ValueError, csv.Error) as exc:
+        except (OSError, TypeError, AttributeError, ValueError, ImportError, csv.Error) as exc:
             QtWidgets.QMessageBox.critical(self, 'Experiment settings', str(exc))
             return
 
@@ -838,7 +860,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.labels = labels
         self.clips = clips
         self.has_video = any(clips.values())
-        self.rate = self.rehearsal_speed.currentData() if mode == 'synthetic' and not self.has_video else 1
+        self.rate = self.rehearsal_speed.currentData() if mode == 'synthetic' and not self.has_video and not camera_enabled else 1
         self.perf_origin = time.perf_counter()
         self.unix_origin = time.time()
         self.clock_origin = None
@@ -860,10 +882,14 @@ class ExperimentDialog(QtWidgets.QDialog):
                      'lsl': shared_factory}
         factory = factories[self.mode_name]
         self.capture = Capture(folder / 'eeg.csv', factory)
+        self.session_video = SessionVideo(folder, self.camera_index.value(), self.now) if camera_enabled else None
         self.state = 'connecting'
-        self.status.setText('Waiting for EEG samples…')
+        self.status.setText('Waiting for EEG and camera…' if self.session_video else 'Waiting for EEG samples…')
         self.start_button.setEnabled(False)
         self.analysis_button.setEnabled(False)
+        self.output_button.setEnabled(False)
+        if self.session_video:
+            self.session_video.start()
         threading.Thread(target=self.capture.run, daemon=True).start()
         self.ready_deadline = time.perf_counter() + 30
         self.ready_timer.start()
@@ -882,11 +908,17 @@ class ExperimentDialog(QtWidgets.QDialog):
         return self.unix_origin + (time.perf_counter() - self.perf_origin) * self.rate
 
     def wait_ready(self):
-        if self.capture.done.is_set() or time.perf_counter() > self.ready_deadline:
-            self.finish(False, self.capture.failure or 'Timed out while waiting for valid EEG samples.')
-        elif self.capture.ready.is_set():
+        video = self.session_video
+        if video and video.camera_done.is_set():
+            self.finish(False, video.camera_error or 'The camera stopped before the experiment began.')
+        elif self.capture.done.is_set():
+            self.finish(False, self.capture.failure or 'The EEG stream stopped.')
+        elif self.capture.ready.is_set() and (video is None or video.ready.is_set()):
             self.ready_timer.stop()
             self.show_screen()
+        elif time.perf_counter() > self.ready_deadline:
+            waiting_for = 'the participant camera' if self.capture.ready.is_set() else 'valid EEG samples'
+            self.finish(False, f'Timed out while waiting for {waiting_for}.')
 
     def show_screen(self):
         self.state = 'running'
@@ -975,8 +1007,11 @@ class ExperimentDialog(QtWidgets.QDialog):
             initial = self.pending_video_stage
             if frame is not None:
                 self.screen.show_frame(frame)
+                presented = self.now()
+                if self.session_video:
+                    self.session_video.submit_task(frame, presented)
                 if initial is not None:
-                    self.clip_started = self.now()
+                    self.clip_started = presented
                     self.record('video_start', initial, when=self.clip_started, planned=self.offset, pulse=True)
                     self.pending_video_stage = None
                     self.activate_stage(initial)
@@ -1042,6 +1077,9 @@ class ExperimentDialog(QtWidgets.QDialog):
 
     def render(self, title, size, hint=''):
         self.screen.render(title, size, hint)
+        if self.session_video:
+            presented = self.now()
+            self.session_video.submit_task(self.screen.grab().toImage(), presented)
 
     @staticmethod
     def task_hint(stage):
@@ -1074,6 +1112,9 @@ class ExperimentDialog(QtWidgets.QDialog):
         if self.state not in ('connecting', 'running'):
             return
         self.state = 'saving'
+        ended = self.now()
+        if self.session_video:
+            self.session_video.finish(ended)
         self.ready_timer.stop()
         self.stage_timer.stop()
         self.completion_timer.stop()
@@ -1083,7 +1124,8 @@ class ExperimentDialog(QtWidgets.QDialog):
             self.screen.deleteLater()
             self.screen = None
         self.activateWindow()
-        self.status.setText('Saving recording and EEG windows…')
+        self.status.setText('Saving EEG, video and synchronized review…' if self.session_video else
+                            'Saving recording and EEG windows…')
         self.journal.close()
         self.capture.stop.set()
         self.saved = SimpleQueue()
@@ -1092,6 +1134,7 @@ class ExperimentDialog(QtWidgets.QDialog):
             self.capture.done.wait()
             success = complete and not self.capture.failure
             error = self.capture.failure or reason
+            windows = None
             self.info.update(complete=success, reason=error)
             try:
                 segments, windows = export_session(self.folder, self.capture, self.events,
@@ -1099,30 +1142,55 @@ class ExperimentDialog(QtWidgets.QDialog):
                 if success and segments != self.expected_segments:
                     success = False
                     error = 'Some intervals did not have enough EEG samples.'
-                    self.info.update(complete=False, reason=error)
-                    (self.folder / 'session.json').write_text(json.dumps(self.info, ensure_ascii=False, indent=2), encoding='utf-8')
-                self.saved.put((success, error, windows))
             except Exception as exc:
-                self.saved.put((False, str(exc), None))
+                success, error = False, str(exc)
+            video = None
+            if self.session_video:
+                try:
+                    video = self.session_video.export(self.capture.parts, self.events, self.clock_origin,
+                                                      ended, UNICORN_CHANNELS)
+                except Exception as exc:
+                    video = {'review': None, 'warnings': [f'Video export failed. {exc}']}
+                self.info['video'] = video
+            if video is not None or not success:
+                self.info.update(complete=success, reason=error)
+                try:
+                    (self.folder / 'session.json').write_text(json.dumps(self.info, ensure_ascii=False, indent=2),
+                                                             encoding='utf-8')
+                except OSError as exc:
+                    success, error = False, str(exc)
+            self.saved.put((success, error, windows, video))
 
         threading.Thread(target=finalize, daemon=True).start()
         self.save_timer.start()
 
     def check_save(self):
         try:
-            complete, reason, windows = self.saved.get_nowait()
+            complete, reason, windows, video = self.saved.get_nowait()
         except Empty:
+            if self.session_video and self.session_video.review_progress is not None:
+                self.status.setText(f'Creating synchronized review… {self.session_video.review_progress}%')
             return
         self.save_timer.stop()
         self.state = 'idle'
         self.start_button.setEnabled(True)
+        self.output_button.setEnabled(True)
         if complete:
-            self.status.setText(f'Saved {windows} EEG windows\n{self.folder}')
+            summary = f'Saved {windows} EEG windows'
             self.result = (self.folder, self.window_samples / FS)
             self.analysis_button.setEnabled(True)
         else:
             summary = f'Partial recording · {windows} EEG windows' if windows is not None else 'Window export failed'
-            self.status.setText(f'{summary}\n{reason}\n{self.folder}')
+            summary += f'\n{reason}'
+        if video:
+            if video['review']:
+                summary += '\nSaved review.mp4'
+            if video['warnings']:
+                summary += '\n' + '\n'.join(video['warnings'])
+        self.status.setText(f'{summary}\n{self.folder}')
+
+    def open_output(self):
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(self.folder.resolve())))
 
     def analyze(self):
         if self.result is not None:

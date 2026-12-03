@@ -133,7 +133,11 @@ class SessionVideo:
         self.task_frames = Queue(maxsize=45)
 
     def start(self):
-        threading.Thread(target=self.capture_camera, daemon=True).start()
+        if self.camera_index is None:
+            self.ready.set()
+            self.camera_done.set()
+        else:
+            threading.Thread(target=self.capture_camera, daemon=True).start()
         threading.Thread(target=self.capture_task, daemon=True).start()
 
     def finish(self, at):
@@ -215,7 +219,8 @@ class SessionVideo:
         if origin is not None and end > origin and (participant_ok or task_ok):
             try:
                 render_review(self.folder, self.participant if participant_ok else None, self.task if task_ok else None,
-                              parts, events, origin, end, channels, self.set_progress)
+                              parts, events, origin, end, channels, self.set_progress,
+                              camera_enabled=self.camera_index is not None)
                 result['review'] = 'review.mp4'
             except Exception as exc:
                 warnings.append(f'Could not create review.mp4. {exc}')
@@ -307,7 +312,7 @@ def draw_condition(frame, text):
         :, :3 * image.width()].reshape(area.shape)
 
 
-def render_review(folder, participant, task, parts, events, origin, end, channels, progress):
+def render_review(folder, participant, task, parts, events, origin, end, channels, progress, *, camera_enabled=True):
     temporary = folder / '.review.tmp.mp4'
     data = np.concatenate(parts) if parts else np.empty((0, 12))
     times = np.maximum.accumulate(data[:, 9]) - origin
@@ -319,6 +324,7 @@ def render_review(folder, participant, task, parts, events, origin, end, channel
         stimulus = TimedReader(task)
         writer = VideoEncoder(temporary, REVIEW_SIZE, REVIEW_FPS)
         condition = 'Between conditions'
+        camera_label = 'Participant camera' if camera_enabled else 'Camera off'
         header = np.full((32, REVIEW_SIZE[0], 3), BG, dtype=np.uint8)
         draw_condition(header, condition)
         total_frames = max(1, math.ceil((end - origin) * REVIEW_FPS))
@@ -333,11 +339,11 @@ def render_review(folder, participant, task, parts, events, origin, end, channel
             frame = np.full((REVIEW_SIZE[1], REVIEW_SIZE[0], 3), BG, dtype=np.uint8)
             frame[:32] = header
             frame[60:370, 20:628] = stimulus.at(when, (608, 310))
-            frame[60:370, 650:1258] = subject.at(when, (608, 310), max_age=.5)
+            frame[60:370, 650:1258] = subject.at(when, (608, 310), max_age=.5) if camera_enabled else 0
             minutes, remainder = divmod(seconds, 60)
             cv2.putText(frame, f'{int(minutes):02d}:{remainder:06.3f}', (20, 25),
                         cv2.FONT_HERSHEY_SIMPLEX, .68, INK, 1, cv2.LINE_AA)
-            for label, x, y in (('Task screen', 20, 52), ('Participant camera', 650, 52),
+            for label, x, y in (('Task screen', 20, 52), (camera_label, 650, 52),
                                 ('Raw EEG | 4 s history | +/-100 uV per channel', 20, 404),
                                 ('-4 s', 86, 713), ('Now', 1222, 713)):
                 cv2.putText(frame, label, (x,y), cv2.FONT_HERSHEY_SIMPLEX, .49, MUTED, 1, cv2.LINE_AA)

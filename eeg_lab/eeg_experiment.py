@@ -19,12 +19,16 @@ from PySide6 import QtCore, QtGui, QtWidgets
 FS = 250
 UNICORN_CHANNELS = ('Fz', 'C3', 'Cz', 'C4', 'Pz', 'PO7', 'Oz', 'PO8')
 CONDITIONS = ('Rest', '3-back')
-INTERACTIVE, TWO_BACK, MULTIPLICATION, SINGLE_VIDEO, BLOCK_VIDEOS, CUSTOM = TASK_MODES = (
-    'Interactive 3-back', 'Interactive 2-back', '3-digit multiplication',
+INTERACTIVE, TWO_BACK, TWO_DIGIT_MULTIPLICATION, MULTIPLICATION, ADDITION, SINGLE_VIDEO, BLOCK_VIDEOS, CUSTOM = TASK_MODES = (
+    'Interactive 3-back', 'Interactive 2-back', '2-digit multiplication', '3-digit multiplication', '3-digit addition',
     'Single timeline video', 'Videos by block', 'Custom task',
 )
 N_BACK_DEPTH = {INTERACTIVE: 3, TWO_BACK: 2}
-BUILTIN_LABELS = {INTERACTIVE: '3-back', TWO_BACK: '2-back', MULTIPLICATION: 'Multiplication'}
+ARITHMETIC = {TWO_DIGIT_MULTIPLICATION: (10, 99, '×'), MULTIPLICATION: (100, 999, '×'), ADDITION: (100, 999, '+')}
+BUILTIN_LABELS = {
+    INTERACTIVE: '3-back', TWO_BACK: '2-back', TWO_DIGIT_MULTIPLICATION: '2-digit multiplication',
+    MULTIPLICATION: 'Multiplication', ADDITION: '3-digit addition',
+}
 TIMELINE_FIELDS = ('block', 'condition', 'start_s', 'end_s', 'split', 'trim_start_s', 'trim_end_s')
 EVENT_FIELDS = ('event', 'block', 'condition', 'trial', 'number', 'target', 'key', 'correct',
                 'rt_ms', 'planned_s', 'video_file', 'video_time_s', 'host_unix_s',
@@ -51,6 +55,7 @@ class Stage:
     cue: str = ''
     trims: tuple[float, float] | None = None
     operands: tuple[int, int] | None = None
+    operator: str = ''
 
 
 @dataclass(frozen=True)
@@ -67,7 +72,7 @@ def condition_names(names):
     return tuple(sorted(dict.fromkeys(names), key=lambda name: (name.casefold() != 'rest', name.casefold())))
 
 
-def read_timeline(path):
+def read_timeline(path, *, session_test_block=None):
     with path.open(encoding='utf-8-sig', newline='') as file:
         reader = csv.DictReader(file)
         if not set(TIMELINE_FIELDS[:4]).issubset(reader.fieldnames or ()):
@@ -93,9 +98,14 @@ def read_timeline(path):
             splits[block] = split
             entries.append((block, name, start, end, trims, (row.get('cue') or '').strip()))
 
-    if len(names) != 2 or len(splits) < 3:
+    if session_test_block is not None:
+        test_block = session_test_block
+        if len(names) > 2 or any(split != ('test' if block == test_block else 'train')
+                                 for block, split in splits.items()):
+            raise ValueError('The saved segment labels or train/test assignments are invalid.')
+    elif len(names) != 2 or len(splits) < 3:
         raise ValueError('Use two condition names, at least two training blocks and one test block.')
-    if any(splits.values()):
+    elif any(splits.values()):
         test = [block for block, split in splits.items() if split == 'test']
         if len(test) != 1 or any(not split for split in splits.values()):
             raise ValueError('Mark each block as train or test. Use exactly one test block.')
@@ -147,17 +157,18 @@ class ExperimentPlan:
 def task_stages(rng, block, duration, *, task=INTERACTIVE, timing=ProtocolTiming(), trims=None):
     label = BUILTIN_LABELS[task]
     duration_ms = round(duration * 1000)
-    if task == MULTIPLICATION:
+    if task in ARITHMETIC:
+        minimum, maximum, operator = ARITHMETIC[task]
         step = round(timing.problem * 1000)
         gap = round(timing.problem_gap * 1000)
         for trial, onset in enumerate(range(0, duration_ms, step + gap), 1):
             shown = min(step, duration_ms - onset)
             pause = min(gap, duration_ms - onset - shown)
             last = onset + shown + pause == duration_ms
-            operands = tuple(rng.randint(100, 999) for _ in range(2))
+            operands = (rng.randint(minimum, maximum), rng.randint(minimum, maximum))
             yield Stage('problem', shown / 1000, block, label, trial, operands=operands,
                         starts_condition=bool(block and trial == 1), ends_condition=bool(block and last and not pause),
-                        trims=trims)
+                        trims=trims, operator=operator)
             if pause:
                 yield Stage('task_pause', pause / 1000, block, label, ends_condition=bool(block and last))
         return
@@ -599,7 +610,7 @@ def write_csv(path, fields, rows):
             temporary.unlink(missing_ok=True)
 
 
-def export_session(folder, capture, events, origin, window_samples, info):
+def export_session(folder, capture, events, origin, window_samples, info, *, ended=None):
     data = np.concatenate(capture.parts) if capture.parts else np.empty((0, 12))
     times = np.maximum.accumulate(data[:, 9])
     indices = {int(marker): index for index, marker in enumerate(data[:, 11]) if marker}
@@ -640,6 +651,15 @@ def export_session(folder, capture, events, origin, window_samples, info):
                     trims = start.get('trims', condition_trims(block, info['test_block']))
                     segments.append((block, start['condition'], first, last, trims))
                 start = None
+        if start is not None and ended is not None and not info['complete']:
+            first = start['sample'] if info['video_playback'] else clock_sample + round(start['planned_s'] * FS)
+            last = int(np.searchsorted(times, ended))
+            if first is not None:
+                first = max(first, segments[-1][3]) if segments else first
+                if 0 <= first < last:
+                    block = start['block']
+                    trims = start.get('trims', condition_trims(block, info['test_block']))
+                    segments.append((block, start['condition'], first, last, trims))
     write_csv(folder / 'segments.csv', TIMELINE_FIELDS,
               ((block, condition, first / FS, last / FS, 'test' if block == info['test_block'] else 'train', *trims)
                for block, condition, first, last, trims in segments))
@@ -717,10 +737,7 @@ class StimulusScreen(QtWidgets.QDialog):
         self.video.repaint()
 
     def keyPressEvent(self, event):
-        controls = {QtCore.Qt.Key.Key_Return: 'enter', QtCore.Qt.Key.Key_Enter: 'enter',
-                    QtCore.Qt.Key.Key_Backspace: 'backspace'}
-        key = controls.get(event.key(), event.text().lower())
-        if not event.isAutoRepeat() and self.experiment.on_key(key):
+        if not event.isAutoRepeat() and self.experiment.on_key(event.text().lower()):
             event.accept()
         else:
             super().keyPressEvent(event)
@@ -815,6 +832,13 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.seed.setMaxLength(10)
         form.addWidget(self.seed_label, 9, 0)
         form.addWidget(self.seed, 9, 1)
+        self.response_label = QtWidgets.QLabel('Participant response')
+        self.response_mode = QtWidgets.QComboBox()
+        self.response_mode.addItem('Mental only', 'mental')
+        self.response_mode.addItem('O/X keys', 'ox')
+        self.response_mode.currentIndexChanged.connect(lambda _: self.preview_timer.start())
+        form.addWidget(self.response_label, 10, 0)
+        form.addWidget(self.response_mode, 10, 1)
         self.timing_box = self.timing_editor()
         setup.addWidget(self.timing_box)
 
@@ -952,11 +976,13 @@ class ExperimentDialog(QtWidgets.QDialog):
                 self.preview.setItem(row, col, QtWidgets.QTableWidgetItem(value))
         task = self.task_mode.currentText()
         if task in N_BACK_DEPTH:
-            detail = f'Digit {plan.timing.digit:g} s → cross {plan.timing.fixation:g} s per trial.'
-        elif task == MULTIPLICATION:
-            detail = f'Problem up to {plan.timing.problem:g} s · gap {plan.timing.problem_gap:g} s.'
+            detail = (f'Digit {plan.timing.digit:g} s → cross {plan.timing.fixation:g} s per trial. '
+                      f'{self.response_mode.currentText()}.')
+        elif task in ARITHMETIC:
+            detail = f'Problem up to {plan.timing.problem:g} s · gap {plan.timing.problem_gap:g} s. Solve mentally.'
         else:
-            detail = 'Condition timing follows the selected CSV or the placeholder schedule.'
+            detail = ('Condition timing follows the selected CSV or the placeholder schedule. '
+                      f'{self.response_mode.currentText()}.')
         if task in BUILTIN_LABELS:
             detail += (f' Fixed seed {self.read_seed(0)}.' if self.seed.text().strip()
                        else ' Example final order · a new seed is drawn at Start.')
@@ -1008,12 +1034,14 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.fields['video'].setEnabled(native)
         self.seed_label.setVisible(native)
         self.seed.setVisible(native)
+        self.response_label.setVisible(selected not in ARITHMETIC)
+        self.response_mode.setVisible(selected not in ARITHMETIC)
         self.timing_box.setVisible(native or selected == BLOCK_VIDEOS)
         for name, (label, field) in self.timing_fields.items():
             if name in ('digit', 'fixation'):
                 show = selected in N_BACK_DEPTH
             elif name in ('problem', 'problem_gap'):
-                show = selected == MULTIPLICATION
+                show = selected in ARITHMETIC
             else:
                 show = native or name == 'block_break' and selected == BLOCK_VIDEOS
             label.setVisible(show)
@@ -1072,8 +1100,7 @@ class ExperimentDialog(QtWidgets.QDialog):
                 raise ValueError('Select an output folder.')
             stream, shared_factory = self.live_source() if mode == 'lsl' else (None, None)
             plan = self.build_plan(seed)
-            if camera_enabled:
-                from .session_video import SessionVideo
+            from .session_video import SessionVideo
             base = Path(values['folder']).expanduser()
             base.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime('EEG_%Y%m%d_%H%M%S_')
@@ -1092,6 +1119,8 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.clips = plan.clips
         self.has_video = any(plan.clips.values())
         self.task = task
+        response_mode = 'mental' if task in ARITHMETIC else self.response_mode.currentData()
+        self.collect_responses = response_mode != 'mental'
         self.rate = self.rehearsal_speed.currentData() if mode == 'synthetic' and not self.has_video and not camera_enabled else 1
         self.perf_origin = time.perf_counter()
         self.unix_origin = time.time()
@@ -1106,7 +1135,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.expected_segments = sum(stage.starts_condition for stage in plan.stages)
         self.info = {'subject': values['subject'], 'mode': self.mode_name, 'seed': seed,
                      'serial': values['serial'], 'intro_placeholder_s': plan.intro, 'speed': self.rate,
-                     'task_source': task, 'video_playback': self.has_video,
+                     'task_source': task, 'response_mode': response_mode, 'video_playback': self.has_video,
                      'conditions': list(plan.labels), 'test_block': plan.test_block,
                      'protocol_timing': asdict(plan.timing), 'lsl_stream': stream,
                      'clips': {clip: path.name if path else None for clip, path in plan.clips.items()}}
@@ -1114,15 +1143,14 @@ class ExperimentDialog(QtWidgets.QDialog):
                      'lsl': shared_factory}
         factory = factories[self.mode_name]
         self.capture = Capture(folder / 'eeg.csv', factory)
-        self.session_video = SessionVideo(folder, self.camera_index.value(), self.now) if camera_enabled else None
+        self.session_video = SessionVideo(folder, self.camera_index.value() if camera_enabled else None, self.now)
         self.state = 'connecting'
-        self.status.setText('Waiting for EEG and camera…' if self.session_video else 'Waiting for EEG samples…')
+        self.status.setText('Waiting for EEG and camera…' if camera_enabled else 'Waiting for EEG samples…')
         self.start_button.setEnabled(False)
         self.settings.setEnabled(False)
         self.analysis_button.setEnabled(False)
         self.output_button.setEnabled(False)
-        if self.session_video:
-            self.session_video.start()
+        self.session_video.start()
         threading.Thread(target=self.capture.run, daemon=True).start()
         self.ready_deadline = time.perf_counter() + 30
         self.ready_timer.start()
@@ -1142,11 +1170,11 @@ class ExperimentDialog(QtWidgets.QDialog):
 
     def wait_ready(self):
         video = self.session_video
-        if video and video.camera_done.is_set():
+        if video.camera_index is not None and video.camera_done.is_set():
             self.finish(False, video.camera_error or 'The camera stopped before the experiment began.')
         elif self.capture.done.is_set():
             self.finish(False, self.capture.failure or 'The EEG stream stopped.')
-        elif self.capture.ready.is_set() and (video is None or video.ready.is_set()):
+        elif self.capture.ready.is_set() and video.ready.is_set():
             self.ready_timer.stop()
             self.show_screen()
         elif time.perf_counter() > self.ready_deadline:
@@ -1172,7 +1200,8 @@ class ExperimentDialog(QtWidgets.QDialog):
                        number=stage.number, target=None if stage.target is None else int(stage.target))
             if stage.operands:
                 left, right = stage.operands
-                row.update(problem=f'{left} × {right}', expected_answer=left * right)
+                row.update(problem=f'{left} {stage.operator} {right}',
+                           expected_answer=left + right if stage.operator == '+' else left * right)
             if stage.trims is not None and event == 'condition_start':
                 row['trims'] = stage.trims
             if stage.clip is not None:
@@ -1207,7 +1236,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         if previous is not None:
             digit_ended = previous.kind == 'digit' and (stage is None or stage.kind != 'fixation')
             n_back_ended = previous.target is not None and (digit_ended or previous.kind in ('fixation', 'video'))
-            if (n_back_ended or previous.kind == 'problem') and not self.answered:
+            if self.collect_responses and n_back_ended and not self.answered:
                 self.record('no_response', previous, when=when)
             if previous.ends_condition:
                 self.record('condition_end', previous, when=when, planned=self.offset, pulse=True)
@@ -1246,8 +1275,7 @@ class ExperimentDialog(QtWidgets.QDialog):
             if frame is not None:
                 self.screen.show_frame(frame)
                 presented = self.now()
-                if self.session_video:
-                    self.session_video.submit_task(frame, presented)
+                self.session_video.submit_task(frame, presented)
                 if initial is not None:
                     self.clip_started = presented
                     self.record('video_start', initial, when=self.clip_started, planned=self.offset, pulse=True)
@@ -1280,15 +1308,21 @@ class ExperimentDialog(QtWidgets.QDialog):
         elif stage.kind == 'digit':
             self.render(str(stage.number), 116, self.task_hint(stage))
         elif stage.kind == 'problem':
-            self.answer_entry = ''
-            self.show_problem(stage)
+            left, right = stage.operands
+            hint = 'Solve in your head'
+            if stage.block == 0:
+                hint = 'Practice  ·  ' + hint
+            self.render(f'{left} {stage.operator} {right} = ?', 77, hint)
         elif stage.kind == 'instructions':
-            if self.task == MULTIPLICATION:
-                self.render('Multiplication\n\nMultiply the two numbers.\nType your answer and press Enter.', 43)
+            if self.task in ARITHMETIC:
+                verb = 'Add' if self.task == ADDITION else 'Multiply'
+                self.render(f'{self.task}\n\n{verb} the two numbers in your head.\n'
+                            'The next problem appears automatically.', 43)
             else:
                 depth = N_BACK_DEPTH[self.task]
-                self.render(f'{depth}-back instructions\n\nSame as {depth} numbers ago: O\n'
-                            f'Different: X\nWatch the first {depth} numbers.', 43)
+                prompt = (f'Same as {depth} numbers ago: O\nDifferent: X' if self.collect_responses else
+                          f'Decide silently whether the number matches {depth} numbers ago.')
+                self.render(f'{depth}-back instructions\n\n{prompt}\nWatch the first {depth} numbers.', 43)
         elif stage.kind == 'video_placeholder':
             self.render('▶\nVideo placeholder', 52, f'Practice starts in {stage.duration:g} s')
         elif stage.kind == 'video' and self.player is None:
@@ -1308,7 +1342,7 @@ class ExperimentDialog(QtWidgets.QDialog):
             return
         if stage.starts_condition:
             self.record('condition_start', stage, when=when, planned=self.offset, pulse=True)
-        if stage.kind in ('digit', 'problem') or stage.kind == 'video' and stage.trial:
+        if self.collect_responses and (stage.kind == 'digit' or stage.kind == 'video' and stage.trial):
             self.stimulus_onset, self.answered = when, False
         event = 'video_digit' if stage.kind == 'video' and stage.trial else stage.kind
         self.record(event, stage, when=when, planned=self.offset,
@@ -1323,50 +1357,21 @@ class ExperimentDialog(QtWidgets.QDialog):
 
     def render(self, title, size, hint=''):
         self.screen.render(title, size, hint)
-        if self.session_video:
-            presented = self.now()
-            self.session_video.submit_task(self.screen.grab().toImage(), presented)
+        presented = self.now()
+        self.session_video.submit_task(self.screen.grab().toImage(), presented)
 
-    @staticmethod
-    def task_hint(stage):
+    def task_hint(self, stage):
         if stage.kind not in ('digit', 'fixation'):
             return ''
         depth = int(stage.condition[0])
         prefix = 'Practice  ·  ' if stage.block == 0 else ''
-        return prefix + (f'Watch the first {depth} numbers' if stage.trial <= depth else 'Same: O     Different: X')
-
-    def show_problem(self, stage, submitted=False):
-        left, right = stage.operands
-        prefix = 'Practice  ·  ' if stage.block == 0 else ''
-        hint = f'Answer submitted: {self.answer_entry}' if submitted else f'Type answer and press Enter: {self.answer_entry}'
-        self.render(f'{left} × {right} = ?', 77, prefix + hint)
-
-    def multiplication_key(self, stage, key):
-        if self.answered:
-            return False
-        if len(key) == 1 and key in '0123456789':
-            self.answer_entry = (self.answer_entry + key)[:6]
-        elif key == 'backspace':
-            self.answer_entry = self.answer_entry[:-1]
-        elif key == 'enter' and self.answer_entry:
-            answer = int(self.answer_entry)
-            when = self.now()
-            self.answered = True
-            self.record('response', stage, when=when, pulse=True, key='ENTER', answer=answer,
-                        correct=int(answer == math.prod(stage.operands)),
-                        rt_ms=round((when - self.stimulus_onset) * 1000, 3))
-        else:
-            return False
-        self.show_problem(stage, self.answered)
-        return True
+        if stage.trial <= depth:
+            return prefix + f'Watch the first {depth} numbers'
+        return prefix + ('Same: O     Different: X' if self.collect_responses else 'Decide silently')
 
     def on_key(self, key):
         stage = self.current
-        if self.state != 'running' or stage is None:
-            return False
-        if stage.kind == 'problem':
-            return self.multiplication_key(stage, key)
-        if key not in ('o', 'x'):
+        if self.state != 'running' or stage is None or not self.collect_responses or key not in ('o', 'x'):
             return False
         if stage.kind in ('video', 'custom') and stage.condition == self.labels[1] and not stage.trial:
             self.record('response', stage, pulse=True, key=key.upper())
@@ -1389,8 +1394,7 @@ class ExperimentDialog(QtWidgets.QDialog):
             return
         self.state = 'saving'
         ended = self.now()
-        if self.session_video:
-            self.session_video.finish(ended)
+        self.session_video.finish(ended)
         self.ready_timer.stop()
         self.stage_timer.stop()
         self.completion_timer.stop()
@@ -1400,8 +1404,7 @@ class ExperimentDialog(QtWidgets.QDialog):
             self.screen.deleteLater()
             self.screen = None
         self.activateWindow()
-        self.status.setText('Saving EEG, video and synchronized review…' if self.session_video else
-                            'Saving recording and EEG windows…')
+        self.status.setText('Saving EEG and synchronized review…')
         self.journal.close()
         self.capture.stop.set()
         self.saved = SimpleQueue()
@@ -1411,30 +1414,29 @@ class ExperimentDialog(QtWidgets.QDialog):
             success = complete and not self.capture.failure
             error = self.capture.failure or reason
             windows = None
-            self.info.update(complete=success, reason=error)
+            trials = [event for event in self.events if event['event'] in ('digit', 'problem', 'video_digit')]
+            main_trials = sum(bool(event['block']) for event in trials)
+            self.info.update(complete=success, reason=error, samples=self.capture.count,
+                             task_trials=main_trials, practice_trials=len(trials) - main_trials)
             try:
                 segments, windows = export_session(self.folder, self.capture, self.events,
-                                                    self.clock_origin, self.window_samples, self.info)
+                                                    self.clock_origin, self.window_samples, self.info, ended=ended)
                 if success and segments != self.expected_segments:
                     success = False
                     error = 'Some intervals did not have enough EEG samples.'
             except Exception as exc:
                 success, error = False, str(exc)
-            video = None
-            if self.session_video:
-                try:
-                    video = self.session_video.export(self.capture.parts, self.events, self.clock_origin,
-                                                      ended, UNICORN_CHANNELS)
-                except Exception as exc:
-                    video = {'review': None, 'warnings': [f'Video export failed. {exc}']}
-                self.info['video'] = video
-            if video is not None or not success:
-                self.info.update(complete=success, reason=error)
-                try:
-                    (self.folder / 'session.json').write_text(json.dumps(self.info, ensure_ascii=False, indent=2),
-                                                             encoding='utf-8')
-                except OSError as exc:
-                    success, error = False, str(exc)
+            try:
+                video = self.session_video.export(self.capture.parts, self.events, self.clock_origin,
+                                                  ended, UNICORN_CHANNELS)
+            except Exception as exc:
+                video = {'review': None, 'warnings': [f'Video export failed. {exc}']}
+            self.info.update(complete=success, reason=error, video=video)
+            try:
+                (self.folder / 'session.json').write_text(json.dumps(self.info, ensure_ascii=False, indent=2),
+                                                         encoding='utf-8')
+            except OSError as exc:
+                success, error = False, str(exc)
             self.saved.put((success, error, windows, video))
 
         threading.Thread(target=finalize, daemon=True).start()
@@ -1452,13 +1454,15 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.start_button.setEnabled(True)
         self.settings.setEnabled(True)
         self.output_button.setEnabled(True)
-        if complete:
-            summary = f'Saved {windows} EEG windows'
+        if self.capture.count > 0:
             self.result = (self.folder, self.window_samples / FS)
             self.analysis_button.setEnabled(True)
-        else:
-            summary = f'Partial recording · {windows} EEG windows' if windows is not None else 'Window export failed'
-            summary += f'\n{reason}'
+        summary = 'Recording saved' if complete else f'Partial recording · {reason}'
+        trials = f'{self.info["task_trials"]} task trials logged'
+        if self.info['practice_trials']:
+            trials += f' + {self.info["practice_trials"]} practice'
+        window_count = f'{windows} EEG windows' if windows is not None else 'EEG window export failed'
+        summary += f'\n{trials} · {window_count} · {self.capture.count} EEG samples'
         if video:
             if video['review']:
                 summary += '\nSaved review.mp4'

@@ -36,7 +36,7 @@ py -3.12 -m venv .venv
 1. Unicorn Suite에서 **DevTools → Unicorn LSL**을 엽니다. 헤드셋을 선택하고 **Open**을 누른 뒤 **send all signals in one stream**을 선택하고 **Start**를 눌러 17채널, 250 Hz 스트림을 송출합니다. Streamname을 비워두면 이름은 `Unicorn`입니다. [Unicorn LSL 매뉴얼](https://github.com/unicorn-bi/Unicorn-Network-Interfaces-Hybrid-Black/blob/main/LSL/unicorn-lsl-interface.md)
 2. 앱의 **Live EEG** 탭에서 같은 이름으로 연결합니다. EEG 8채널의 파형이 모두 갱신되는지 확인하고, 평평하거나 큰 잡음이 반복되는 채널은 전극 접촉을 점검합니다. 측정이 끝날 때까지 Unicorn LSL의 송출을 유지합니다.
 3. **Run experiment**에서 **Task source → Interactive 3-back**, **EEG source → Current Unicorn LSL connection**을 선택합니다. **Participant code**와 **Output folder**를 입력하고 **EEG window length**는 기본 4초로 둡니다. 시작 전 영상 자리표시자를 건너뛰려면 **Intro placeholder (s)**에 `0`을 입력합니다.
-4. **Start experiment**를 누르면 유효한 EEG 샘플을 받은 뒤 전체 화면 과제와 기록이 시작됩니다. **Rest**에서는 눈을 뜨고 중앙 십자를 봅니다. **3-back**에서는 처음 세 숫자를 보고, 네 번째부터 세 칸 전 숫자와 같으면 `O`, 다르면 `X`를 누릅니다. 기본 설정으로 지시문과 연습부터 본 측정까지 약 14분입니다. 중간에 중단하려면 `Esc`를 누릅니다. 앱은 그때까지 받은 데이터를 저장합니다.
+4. **Start experiment**를 누르면 유효한 EEG 샘플을 받은 뒤 전체 화면 과제와 기록이 시작됩니다. **Rest**에서는 눈을 뜨고 중앙 십자를 봅니다. **3-back**에서는 처음 세 숫자를 보고, 네 번째부터 세 칸 전 숫자와 같은지 머릿속으로 판단합니다. 버튼 응답이 필요한 경우 실험 전에 **Participant response → O/X keys**를 선택합니다. 기본 설정으로 지시문과 연습부터 본 측정까지 약 14분입니다. 중간에 중단하려면 실험자가 `Esc`를 누릅니다. 앱은 그때까지 받은 데이터를 저장합니다.
 
 한 번의 실행에서 블록 1~4는 Rest와 3-back을 각각 60초씩 기록합니다. 블록 5는 조건별 30초 구간 4개씩을 무작위 순서로 기록합니다. 기본 4초 창 기준으로 품질 제외 전 학습용 96개, 최종 평가용 32개가 생성됩니다.
 
@@ -46,6 +46,8 @@ py -3.12 -m venv .venv
 2. **Analysis settings**를 확인하고 **Run final evaluation**을 누릅니다. 앱이 블록 1~4 전체로 다시 학습하고 블록 5에서 평가합니다. **Predictions** 탭에서 구간별 예측을, **LDA weights** 탭에서 계수, bias와 혼동행렬을 확인합니다.
 3. 나중에 다시 분석하려면 **Decoding → Open EEG CSV**에서 같은 세션 폴더의 `eeg.csv`와 `segments.csv`를 차례로 엽니다. 측정에 다른 창 길이를 사용했다면 **Analysis settings → Window length**도 맞춥니다.
 
+실험 도중 실험자가 `Esc`를 누르면 그때까지 받은 샘플과 종료된 시점까지의 조건 구간을 저장합니다. 완료 화면에 제시된 과제 trial 수, 별도의 연습 trial 수, 저장한 EEG window 수와 샘플 수가 표시됩니다. 영상에서 자극 CSV를 사용하면 해당 자극의 trial 수도 집계됩니다. EEG를 받은 세션은 **Analyze session → Full recording**에서 전체 파형을 확인할 수 있습니다. 모은 학습 블록과 평가 구간에 따라 교차검증과 최종 평가 가능 여부가 표시됩니다.
+
 **Signal & PSD**에서는 선택한 구간과 채널의 스펙트럼을 **Filtered PSD**와 **Raw PSD**로 볼 수 있습니다. **Notch**를 `0`으로 설정하면 노치 필터가 꺼집니다.
 
 ### 세션 폴더
@@ -54,15 +56,15 @@ py -3.12 -m venv .venv
 |---|---|
 | `eeg.csv` | 연속 EEG 원신호와 샘플 시각, 유효성 표시 |
 | `segments.csv` | 조건별 시작·종료 시각과 학습·평가 구분 |
-| `events.csv` | 자극과 참가자 응답, 정답 여부와 반응시간 |
+| `events.csv` | 자극 시각과 정답. 버튼 응답을 켠 세션에서는 참가자 응답과 반응시간도 기록 |
 | `windows.csv`, `windows/` | 분할한 EEG 파일과 구간별 기본 품질 정보 |
 | `session.json` | 참가자 코드, 설정, 난수 시드와 완료 여부 |
 
 ### 피험자 카메라와 동기화 영상
 
-1. **Run experiment**에서 **Record participant camera**를 켭니다. **Camera 0**이 기본값입니다. 여러 카메라가 연결돼 있으면 카메라 번호를 고릅니다.
-2. 평소처럼 **Task source**, **EEG source**와 **Output folder**를 선택하고 **Start experiment**를 누릅니다. 앱은 EEG와 카메라 프레임을 받은 뒤 과제를 시작합니다. 카메라를 사용하는 리허설은 실제 시간인 1배속으로 진행합니다.
-3. 측정 후 화면에 표시되는 합본 생성이 끝나면 **Open session folder**를 누릅니다. `review.mp4`에는 왼쪽에 과제 화면, 오른쪽에 피험자 영상, 아래에 채널별 원시 EEG의 최근 4초가 표시됩니다. 상단에는 실험 경과시간과 현재 조건이 표시됩니다.
+1. 피험자 얼굴과 움직임도 기록하려면 **Run experiment**에서 **Record participant camera**를 켭니다. **Camera 0**이 기본값입니다. 여러 카메라가 연결돼 있으면 카메라 번호를 고릅니다.
+2. **Task source**, **EEG source**와 **Output folder**를 선택하고 **Start experiment**를 누릅니다. 앱은 EEG와 선택한 카메라에서 프레임을 받은 뒤 과제를 시작합니다. 카메라를 사용하는 리허설은 실제 시간인 1배속으로 진행합니다.
+3. 측정 후 합본 생성이 끝나면 **Open session folder**를 누릅니다. `review.mp4`에는 왼쪽에 과제 화면, 아래에 8채널 원시 EEG의 최근 4초, 상단에 경과시간과 조건을 표시합니다. 오른쪽은 카메라를 켜면 피험자 영상, 끄면 검은 화면입니다.
 
 | 파일 | 내용 |
 |---|---|
@@ -75,7 +77,8 @@ MP4는 영상 전용입니다. 동기화는 EEG 샘플의 시각과 앱에서 �
 
 ### 리허설과 다른 과제
 
-- **Interactive 2-back**은 처음 두 숫자를 본 뒤 두 칸 전 숫자와 같으면 `O`, 다르면 `X`를 누릅니다. **3-digit multiplication**에서는 세 자리 수 두 개를 곱한 답을 숫자로 입력하고 `Enter`로 제출합니다. `events.csv`에는 곱셈 문제, 제출한 답, 정답, 반응시간이 기록됩니다.
+- **Interactive 2-back**은 처음 두 숫자를 본 뒤 두 칸 전 숫자와 같은지 판단합니다. **Participant response**의 기본값은 **Mental only**이고, **O/X keys**를 선택하면 일치할 때 `O`, 다를 때 `X`로 응답을 기록할 수 있습니다.
+- **2-digit multiplication**, **3-digit multiplication**, **3-digit addition**에서는 참가자가 문제를 머릿속으로 풉니다. 설정한 시간이 지나면 다음 문제로 자동 진행됩니다. `events.csv`에 제시한 문제와 정답, 제시 시각이 기록됩니다.
 - 앱에서 직접 제시하는 과제는 **Protocol timing**에서 준비·연습·블록 사이 휴식, 학습 블록 수와 평가 조건 쌍 수, 조건별 길이와 EEG 앞뒤 제외 시간, 숫자·십자 또는 곱셈 문제의 표시 시간을 조정할 수 있습니다. **Timeline preview**에서 구간별 시작·종료 시각과 화면 내용을 확인합니다.
 - **Random seed**에 `0`부터 `4294967295`까지의 정수를 입력하면 같은 과제와 설정으로 숫자·문제 및 평가 순서를 다시 생성할 수 있습니다. 비워두면 시작할 때 뽑은 seed를 `session.json`에 저장합니다. Seed가 비어 있을 때 미리보기는 평가 순서의 예시를 보여줍니다.
 - **Direct Unicorn**을 선택하면 실험 창에서 장비에 직접 연결할 수 있습니다.

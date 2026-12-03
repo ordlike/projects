@@ -1,6 +1,7 @@
 """Offline EEG decoding GUI for Unicorn CSV and Shin Dataset A recordings."""
 
 import csv
+import json
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,6 +81,7 @@ class Recording:
     channels: tuple[str, ...]
     source: str
     labels: tuple[str, ...] = CONDITIONS
+    partial: bool = False
 
 
 def normalize(name):
@@ -143,8 +145,23 @@ def validate_intervals(intervals, sample_count):
 def load_csv_recording(eeg_path, interval_path):
     fs = FS
     samples, bad = read_eeg_csv(eeg_path)
-    timeline, test_block = read_timeline(interval_path)
-    labels = condition_names(item.condition for item in timeline)
+    metadata = eeg_path.with_name('session.json')
+    partial = None
+    if eeg_path.name == 'eeg.csv' and interval_path == eeg_path.with_name('segments.csv') and metadata.is_file():
+        session = json.loads(metadata.read_text(encoding='utf-8'))
+        if isinstance(session, dict) and session.get('complete') is False:
+            partial = session
+    if partial is None:
+        timeline, test_block = read_timeline(interval_path)
+        labels = condition_names(item.condition for item in timeline)
+    else:
+        test_block, names = partial.get('test_block'), partial.get('conditions')
+        if type(test_block) is not int or test_block < 1 or not isinstance(names, list) or len(names) != 2:
+            raise ValueError('The partial session is missing its planned conditions or evaluation block.')
+        if not all(isinstance(name, str) and name.strip() for name in names) or names[0] == names[1]:
+            raise ValueError('The partial session contains invalid condition names.')
+        labels = tuple(names)
+        timeline, _ = read_timeline(interval_path, session_test_block=test_block) if interval_path.is_file() else ([], test_block)
     intervals = []
     for item in timeline:
         if item.end > (len(samples) + 0.5) / fs:
@@ -152,7 +169,8 @@ def load_csv_recording(eeg_path, interval_path):
         intervals.append(Interval(item.block, labels.index(item.condition), round(item.start * fs),
                                   round(item.end * fs), *item.trims))
     intervals = validate_intervals(intervals, len(samples))
-    return Recording(samples, bad, fs, intervals, test_block, UNICORN_CHANNELS, eeg_path.name, labels)
+    return Recording(samples, bad, fs, intervals, test_block, UNICORN_CHANNELS, eeg_path.name, labels,
+                     partial is not None)
 
 
 def load_shin_recording(eeg_path):
@@ -323,6 +341,8 @@ class Windows:
 def extract_windows(recording, settings, *, final=False):
     fs = recording.fs
     intervals = [interval for interval in recording.intervals if (interval.block == recording.test_block) == final]
+    if not intervals:
+        raise ValueError('No evaluation intervals were recorded.' if final else 'No labeled training intervals were recorded.')
     max_duration = max((interval.end - interval.start - round(interval.trim_start * fs)
                         - round(interval.trim_end * fs)) / fs for interval in intervals)
     window, welch_size, overlap, theta, alpha, sos, padlen = analysis_parameters(settings, fs, max_duration)
@@ -379,6 +399,8 @@ def decoder(settings):
 
 def validate_model(recording, settings, training):
     expected = {interval.block for interval in recording.intervals} - {recording.test_block}
+    if len(expected) < 2:
+        raise ValueError('Cross-validation needs at least two recorded training blocks.')
     if set(training.blocks) != expected:
         raise ValueError('유효한 분석 구간이 하나도 없는 학습 블록이 있습니다.')
     for block in expected:
@@ -406,6 +428,7 @@ class DecoderPanel(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.recording = None
+        self.signal_intervals = []
         self.training = None
         self.spectra_by_start = {}
         self.recording_defaults = {'notch': '60', 'peak': '200'}
@@ -549,7 +572,7 @@ class DecoderPanel(QtWidgets.QWidget):
         index = self.interval_choice.currentIndex()
         if self.recording is None or index < 0:
             return
-        interval = self.recording.intervals[index]
+        interval = self.signal_intervals[index]
         fs = self.recording.fs
         first = interval.start + round(interval.trim_start * fs) if sample is None else sample
         with QtCore.QSignalBlocker(self.offset):
@@ -564,7 +587,7 @@ class DecoderPanel(QtWidgets.QWidget):
             return
         recording = self.recording
         fs = recording.fs
-        interval = recording.intervals[interval_index]
+        interval = self.signal_intervals[interval_index]
         start = interval.start + self.offset.value()
         stop = min(start + self.preview_window(interval), interval.end)
         trace = recording.samples[start:stop, channel]
@@ -644,8 +667,8 @@ class DecoderPanel(QtWidgets.QWidget):
 
     def open_selected_window(self, row, _column):
         sample = self.table.item(row, 1).data(QtCore.Qt.ItemDataRole.UserRole)
-        for index, interval in enumerate(self.recording.intervals):
-            if interval.start <= sample < interval.end:
+        for index, interval in enumerate(self.signal_intervals):
+            if interval.label >= 0 and interval.start <= sample < interval.end:
                 with QtCore.QSignalBlocker(self.interval_choice):
                     self.interval_choice.setCurrentIndex(index)
                 self.select_signal_interval(sample=sample)
@@ -750,10 +773,16 @@ class DecoderPanel(QtWidgets.QWidget):
         self.recording_defaults = defaults
         self.recording = recording
         labels = ' vs '.join(recording.labels)
-        self.source.setText(f'{labels}  ·  {recording.source}  ·  {recording.fs} Hz  ·  {", ".join(recording.channels)}')
+        source = 'Partial session  ·  ' if recording.partial else ''
+        self.source.setText(f'{source}{labels}  ·  {recording.source}  ·  {recording.fs} Hz  ·  {", ".join(recording.channels)}')
+        self.signal_intervals = recording.intervals
+        if recording.partial:
+            self.signal_intervals = [Interval(0, -1, 0, len(recording.samples), 0, 0), *recording.intervals]
         self.schedule_validation()
         names = [f'{i + 1:02}  ·  Block {it.block}  ·  {recording.labels[it.label]}  ·  {it.start / recording.fs:.1f}s'
                  for i, it in enumerate(recording.intervals)]
+        if recording.partial:
+            names.insert(0, 'Full recording')
         with QtCore.QSignalBlocker(self.interval_choice), QtCore.QSignalBlocker(self.channel_choice):
             self.interval_choice.clear()
             self.interval_choice.addItems(names)
@@ -784,12 +813,24 @@ class DecoderPanel(QtWidgets.QWidget):
             predicted = validate_model(self.recording, settings, training)
         except ValueError as exc:
             self.validation.setText(str(exc))
+            if self.recording.partial:
+                self.final.setText('Final evaluation needs usable training blocks and recorded evaluation windows.')
         else:
             self.training = (settings, training)
             self.validation.setText(result_summary(training, predicted, self.recording.labels))
             self.show_results('Cross-validation', training, predicted)
-            self.final_button.setEnabled(True)
-        interval = self.recording.intervals[self.interval_choice.currentIndex()]
+            if self.recording.partial:
+                try:
+                    test = extract_windows(self.recording, settings, final=True)
+                    if np.unique(test.labels).size < 2:
+                        raise ValueError('Final evaluation needs a usable window from each condition.')
+                except ValueError as exc:
+                    self.final.setText(str(exc))
+                else:
+                    self.final_button.setEnabled(True)
+            else:
+                self.final_button.setEnabled(True)
+        interval = self.signal_intervals[self.interval_choice.currentIndex()]
         start = interval.start + self.offset.value()
         self.select_signal_interval(sample=start)
 

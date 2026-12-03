@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent
 DEPENDENCIES = (
     'numpy==1.26.4', 'scipy==1.13.1', 'scikit-learn==1.4.2', 'matplotlib==3.8.4',
     'brainflow==5.24.0', 'pylsl==1.18.2', 'ffpyplayer==4.5.4', 'pyinstaller==6.22.3',
+    'PySide6-Essentials==6.10.2', 'pyqtgraph==0.13.7',
 )
 
 
@@ -39,9 +40,12 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     options = [
         '--noconfirm', '--noupx', '--onefile', '--windowed', '--name', 'EEGDecoder-win-x64',
+        '--paths', str(ROOT.parent), '--exclude-module', 'tkinter',
         '--distpath', str(args.output.resolve()), '--workpath', str(work), '--specpath', str(work),
         '--copy-metadata', 'brainflow', '--copy-metadata', 'ffpyplayer',
         '--copy-metadata', 'pylsl', '--collect-binaries', 'pylsl',
+        '--copy-metadata', 'PySide6-Essentials', '--copy-metadata', 'shiboken6',
+        '--copy-metadata', 'pyqtgraph',
         '--collect-submodules', 'ffpyplayer',
     ]
 
@@ -74,7 +78,7 @@ def main():
         if runtime.is_file():
             bundle('--add-binary', runtime, '.')
 
-    run([*options, str(ROOT / 'eeg_decoder.py')])
+    run([*options, str(ROOT.parent / 'app' / '__main__.py')])
 
 
 if __name__ == '__main__':

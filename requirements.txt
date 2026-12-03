@@ -1,5 +1,9 @@
-numpy==2.0.2
+numpy==1.26.4
 scipy==1.13.1
 pylsl==1.18.2
 PySide6-Essentials==6.10.2
 pyqtgraph==0.13.7
+scikit-learn==1.4.2
+matplotlib==3.8.4
+brainflow==5.24.0
+ffpyplayer==4.5.4

@@ -1,15 +1,14 @@
 """Offline EEG decoding GUI for Unicorn CSV and Shin Dataset A recordings."""
 
 import csv
-import tkinter as tk
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from tkinter import filedialog, font, messagebox, ttk
 from zipfile import BadZipFile, ZipFile
 
 import numpy as np
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from PySide6 import QtCore, QtWidgets
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
 from scipy import io, signal
@@ -19,7 +18,7 @@ from sklearn.model_selection import LeaveOneGroupOut, cross_val_predict
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from eeg_experiment import CONDITIONS, FS, UNICORN_CHANNELS, ExperimentDialog, condition_names, read_timeline
+from .eeg_experiment import CONDITIONS, FS, UNICORN_CHANNELS, condition_names, read_timeline
 
 SHIN_CHANNELS = ('AFz', 'C3', 'Cz', 'C4', 'Pz', 'O1', 'POz', 'O2')
 BACKGROUND = '#0f1821'
@@ -28,12 +27,9 @@ FIELD = '#1c2c39'
 BORDER = '#2b3b49'
 INK = '#e5edf4'
 MUTED = '#9dafbf'
-ACCENT = '#63dfc7'
-ACTIVE = '#294657'
-SELECTED = '#315465'
 REST_COLOR = '#54dfca'
 TASK_COLOR = '#ffc38b'
-CONFUSION_COLORS = LinearSegmentedColormap.from_list('unicorn_teal', (FIELD, '#315d68', ACCENT))
+CONFUSION_COLORS = LinearSegmentedColormap.from_list('unicorn_teal', (FIELD, '#315d68', '#63dfc7'))
 FIELDS = (
     ('low', 'Band-pass low (Hz)', '0.5'),
     ('high', 'Band-pass high (Hz)', '30'),
@@ -48,61 +44,6 @@ FIELDS = (
     ('peak', 'Max. peak-to-peak (µV)', '200'),
     ('flat', 'Min. peak-to-peak (µV)', '0.5'),
 )
-
-
-def configure_theme(root):
-    style = ttk.Style(root)
-    style.theme_use('clam')
-    default = font.nametofont('TkDefaultFont', root=root)
-    families = font.families(root)
-    family = next((name for name in ('Malgun Gothic', 'Segoe UI') if name in families), default.actual('family'))
-    default.configure(family=family, size=10)
-    root.configure(background=BACKGROUND)
-    style.configure('.', font=(family, 10), foreground=INK, background=BACKGROUND, focuscolor=ACCENT)
-    style.configure('TFrame', background=BACKGROUND)
-    style.configure('Card.TFrame', background=PANEL)
-    style.configure('TLabel', background=BACKGROUND)
-    style.configure('Muted.TLabel', foreground=MUTED)
-    style.configure('Card.TLabel', background=PANEL)
-    style.configure('Title.TLabel', font=(family, 23, 'bold'))
-    style.configure('Section.TLabel', font=(family, 14, 'bold'))
-    style.configure('TLabelframe', background=PANEL, bordercolor=BORDER, relief='solid', borderwidth=1)
-    style.configure('TLabelframe.Label', background=BACKGROUND, foreground=MUTED, font=(family, 10, 'bold'))
-
-    style.configure('TButton', padding=(10, 6), background=FIELD, bordercolor='#3a4e5e',
-                    lightcolor=FIELD, darkcolor=FIELD, relief='flat', borderwidth=1)
-    style.map('TButton', background=[('disabled', PANEL), ('active', ACTIVE)],
-              foreground=[('disabled', '#8293a3')], bordercolor=[('focus', ACCENT)])
-    style.configure('Accent.TButton', background=ACCENT, foreground='#09241f', bordercolor=ACCENT,
-                    lightcolor=ACCENT, darkcolor=ACCENT, font=(family, 10, 'bold'))
-    style.map('Accent.TButton', background=[('disabled', PANEL), ('pressed', '#54cbb4'), ('active', '#8ae9d7')])
-
-    for widget in ('TEntry', 'TCombobox'):
-        style.configure(widget, padding=4, fieldbackground=FIELD, background=FIELD, bordercolor='#3a4e5e',
-                        lightcolor=FIELD, darkcolor=FIELD, insertcolor=INK, selectbackground=SELECTED,
-                        selectforeground=INK)
-        style.map(widget, fieldbackground=[('disabled', PANEL), ('readonly', FIELD)],
-                  foreground=[('disabled', '#8293a3')], bordercolor=[('focus', ACCENT)])
-    style.configure('TCombobox', arrowcolor=MUTED)
-    style.configure('TRadiobutton', indicatorbackground=FIELD, indicatorforeground=ACCENT)
-    style.map('TRadiobutton', background=[('active', BACKGROUND)])
-    for name, color in (('background', FIELD), ('foreground', INK), ('selectBackground', SELECTED), ('selectForeground', INK)):
-        root.option_add(f'*TCombobox*Listbox.{name}', color)
-
-    style.configure('TNotebook', background=BACKGROUND, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
-                    borderwidth=1)
-    style.configure('TNotebook.Tab', padding=(13, 8), background='#172530', foreground=MUTED, bordercolor=BORDER,
-                    lightcolor=BORDER, darkcolor=BORDER)
-    style.map('TNotebook.Tab', background=[('selected', '#213841'), ('active', ACTIVE)],
-              foreground=[('selected', '#82ead6')], bordercolor=[('selected', '#476a70')])
-    style.configure('Treeview', background=PANEL, fieldbackground=PANEL, foreground=INK, rowheight=25, bordercolor=BORDER)
-    style.configure('Treeview.Heading', background=FIELD, foreground='#b9ccd9', bordercolor=BORDER,
-                    lightcolor=FIELD, darkcolor=FIELD, font=(family, 10, 'bold'))
-    style.map('Treeview', background=[('selected', SELECTED)], foreground=[('selected', INK)])
-    for widget in ('Horizontal.TScale', 'Vertical.TScrollbar'):
-        style.configure(widget, background=FIELD, troughcolor=BACKGROUND, bordercolor=BORDER, arrowcolor=MUTED,
-                        lightcolor=FIELD, darkcolor=FIELD)
-        style.map(widget, background=[('active', ACTIVE)])
 
 
 def style_plot(axis):
@@ -456,135 +397,149 @@ def result_summary(windows, predicted, conditions=CONDITIONS):
     )
 
 
-class DecoderApp:
-    def __init__(self, root):
-        self.root = root
+class DecoderPanel(QtWidgets.QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.recording = None
-        self.pending = None
         self.training = None
         self.spectra_by_start = {}
         self.recording_defaults = {'notch': '60', 'peak': '200'}
-        configure_theme(root)
-        root.title('EEG Lab | Experiment and decoding')
-        root.minsize(930, 680)
-        root.geometry('1110x830')
-        frame = ttk.Frame(root, padding=(22, 15))
-        frame.pack(fill='both', expand=True)
+        self.validation_timer = QtCore.QTimer(self, singleShot=True, interval=300)
+        self.validation_timer.timeout.connect(self.run_validation)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
 
-        header = ttk.Frame(frame)
-        header.pack(fill='x', pady=(0, 9))
-        ttk.Label(header, text='EEG Lab', style='Title.TLabel').pack(side='left')
-        self.caption = tk.StringVar(master=root, value='Experiment and decoding')
-        ttk.Label(header, textvariable=self.caption, style='Muted.TLabel').pack(side='left', padx=13, pady=(7, 0))
+        files = QtWidgets.QHBoxLayout()
+        for text, handler in (
+            ('Load demo', self.open_demo), ('Open EEG CSV', self.open_csv),
+            ('Open Shin EEG', self.open_shin),
+        ):
+            button = QtWidgets.QPushButton(text)
+            button.clicked.connect(handler)
+            files.addWidget(button)
+        files.addStretch()
+        format_button = QtWidgets.QPushButton('File format')
+        format_button.clicked.connect(self.show_input_format)
+        files.addWidget(format_button)
+        layout.addLayout(files)
 
-        files = ttk.Frame(frame)
-        files.pack(fill='x', pady=(0, 6))
-        ttk.Button(files, text='Run experiment', command=self.open_experiment, style='Accent.TButton').pack(side='left', padx=(0, 10))
-        ttk.Button(files, text='Load demo', command=self.open_demo).pack(side='left')
-        ttk.Button(files, text='Open EEG CSV', command=self.open_csv).pack(side='left', padx=6)
-        ttk.Button(files, text='Open Shin EEG', command=self.open_shin).pack(side='left')
-        ttk.Button(files, text='File format', command=self.show_input_format).pack(side='right')
-        self.source = tk.StringVar(master=root, value='Select a recording to inspect or decode.')
-        ttk.Label(frame, textvariable=self.source, wraplength=850, style='Muted.TLabel').pack(anchor='w', pady=(0, 8))
+        self.source = QtWidgets.QLabel('Select a recording to inspect or decode.')
+        self.source.setObjectName('muted')
+        self.source.setWordWrap(True)
+        layout.addWidget(self.source)
 
-        panel = ttk.LabelFrame(frame, text='Analysis settings', padding=(13, 8))
-        panel.pack(fill='x', pady=(0, 10))
+        settings = QtWidgets.QGroupBox('Analysis settings')
+        settings_layout = QtWidgets.QGridLayout(settings)
         self.fields = {}
         for index, (name, label, default) in enumerate(FIELDS):
-            row, column = divmod(index, 3)
-            field = tk.StringVar(master=root, value=default)
-            field.trace_add('write', self.schedule_validation)
-            self.fields[name] = field
-            ttk.Label(panel, text=label, style='Card.TLabel').grid(row=row, column=2 * column, sticky='w', pady=3)
-            ttk.Entry(panel, textvariable=field, width=8).grid(row=row, column=2 * column + 1, padx=(8, 20), sticky='w')
-        self.shrinkage = tk.StringVar(master=root, value='auto')
-        self.shrinkage.trace_add('write', self.schedule_validation)
-        ttk.Label(panel, text='LDA shrinkage (auto or 0–1)', style='Card.TLabel').grid(row=4, column=0, columnspan=3, sticky='w', pady=3)
-        ttk.Combobox(panel, textvariable=self.shrinkage, width=7, values=('auto', '0', '0.1', '0.25', '0.5', '1')).grid(
-            row=4, column=3, padx=(5, 12), sticky='w',
-        )
-        panel.columnconfigure(5, weight=1)
-        ttk.Button(panel, text='Reset defaults', command=self.reset_settings).grid(
-            row=4, column=4, columnspan=2, sticky='e',
-        )
+            row, column = divmod(index, 4)
+            entry = QtWidgets.QLineEdit(default)
+            entry.setMaximumWidth(82)
+            entry.textChanged.connect(self.schedule_validation)
+            self.fields[name] = entry
+            settings_layout.addWidget(QtWidgets.QLabel(label), row, 2 * column)
+            settings_layout.addWidget(entry, row, 2 * column + 1)
+        self.shrinkage = QtWidgets.QComboBox()
+        self.shrinkage.setEditable(True)
+        self.shrinkage.addItems(('auto', '0', '0.1', '0.25', '0.5', '1'))
+        self.shrinkage.currentTextChanged.connect(self.schedule_validation)
+        settings_layout.addWidget(QtWidgets.QLabel('LDA shrinkage (auto or 0–1)'), 3, 0, 1, 2)
+        settings_layout.addWidget(self.shrinkage, 3, 2, 1, 2)
+        reset = QtWidgets.QPushButton('Reset defaults')
+        reset.clicked.connect(self.reset_settings)
+        settings_layout.addWidget(reset, 3, 6, 1, 2, QtCore.Qt.AlignmentFlag.AlignRight)
+        layout.addWidget(settings)
 
-        self.validation = tk.StringVar(master=root, value='Leave-one-block-out validation')
-        self.final = tk.StringVar(master=root, value='Run after choosing the analysis settings.')
-        scores = ttk.Frame(frame)
-        scores.pack(fill='x', pady=(0, 12))
-        scores.columnconfigure((0, 1), weight=1, uniform='scores')
-        for column, (title, value) in enumerate((('Cross-validation', self.validation), ('Final evaluation', self.final))):
-            section = ttk.LabelFrame(scores, text=title, padding=(12, 6))
-            section.grid(row=0, column=column, sticky='nsew', padx=(0, 9) if column == 0 else 0)
-            ttk.Label(section, textvariable=value, wraplength=420, style='Card.TLabel').pack(anchor='w')
+        self.validation = QtWidgets.QLabel('Leave-one-block-out validation')
+        self.final = QtWidgets.QLabel('Run after choosing the analysis settings.')
+        scores = QtWidgets.QHBoxLayout()
+        for title, value in (('Cross-validation', self.validation), ('Final evaluation', self.final)):
+            section = QtWidgets.QGroupBox(title)
+            section_layout = QtWidgets.QVBoxLayout(section)
+            value.setWordWrap(True)
+            value.setMinimumHeight(2 * value.fontMetrics().lineSpacing() + 3)
+            section_layout.addWidget(value)
             if value is self.final:
-                self.final_button = ttk.Button(section, text='Run final evaluation', command=self.run_final, state='disabled')
-                self.final_button.pack(anchor='w', pady=(4, 0))
+                self.final_button = QtWidgets.QPushButton('Run final evaluation')
+                self.final_button.setEnabled(False)
+                self.final_button.clicked.connect(self.run_final)
+                section_layout.addWidget(self.final_button, alignment=QtCore.Qt.AlignmentFlag.AlignLeft)
+            section_layout.addStretch()
+            scores.addWidget(section, 1)
+        layout.addLayout(scores)
 
-        self.tabs = ttk.Notebook(frame)
-        self.tabs.pack(fill='both', expand=True)
-        self.signal_tab = ttk.Frame(self.tabs, padding=10, style='Card.TFrame')
-        self.results_tab = ttk.Frame(self.tabs, padding=10, style='Card.TFrame')
-        model_tab = ttk.Frame(self.tabs, padding=10, style='Card.TFrame')
-        self.tabs.add(self.signal_tab, text='Signal & PSD')
-        self.tabs.add(self.results_tab, text='Predictions')
-        self.tabs.add(model_tab, text='LDA weights')
+        self.tabs = QtWidgets.QTabWidget()
+        self.signal_tab = QtWidgets.QWidget()
+        self.results_tab = QtWidgets.QWidget()
+        model_tab = QtWidgets.QWidget()
+        self.tabs.addTab(self.signal_tab, 'Signal && PSD')
+        self.tabs.addTab(self.results_tab, 'Predictions')
+        self.tabs.addTab(model_tab, 'LDA weights')
         self.setup_signal_tab()
+        layout.addWidget(self.tabs, 1)
 
-        self.details = tk.StringVar(master=root, value='Window predictions')
-        ttk.Label(self.results_tab, textvariable=self.details, style='Card.TLabel').pack(anchor='w')
-        table = ttk.Frame(self.results_tab, style='Card.TFrame')
-        table.pack(fill='both', expand=True, pady=(4, 0))
-        columns = ('block', 'start', 'end', 'label', 'prediction', 'score', 'correct')
-        self.table = ttk.Treeview(table, columns=columns, show='headings', height=7)
+        results_layout = QtWidgets.QVBoxLayout(self.results_tab)
+        self.details = QtWidgets.QLabel('Window predictions')
+        results_layout.addWidget(self.details)
         headings = ('Block', 'Start (s)', 'End (s)', 'Actual', 'Predicted', 'LDA score', 'Match')
-        for column, heading in zip(columns, headings):
-            self.table.heading(column, text=heading)
-            self.table.column(column, width=92, anchor='center')
-        self.table.bind('<Double-1>', self.open_selected_window)
-        scroll = ttk.Scrollbar(table, orient='vertical', command=self.table.yview)
-        self.table.configure(yscrollcommand=scroll.set)
-        scroll.pack(side='right', fill='y')
-        self.table.pack(fill='both', expand=True)
+        self.table = QtWidgets.QTableWidget(0, len(headings))
+        self.table.setHorizontalHeaderLabels(headings)
+        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.cellDoubleClicked.connect(self.open_selected_window)
+        results_layout.addWidget(self.table)
 
-        self.model_status = tk.StringVar(master=root)
-        ttk.Label(model_tab, textvariable=self.model_status, style='Card.TLabel').pack(anchor='w')
+        model_layout = QtWidgets.QVBoxLayout(model_tab)
+        self.model_status = QtWidgets.QLabel()
+        self.model_status.setWordWrap(True)
+        model_layout.addWidget(self.model_status)
         self.model_figure = Figure(layout='constrained', facecolor=PANEL)
-        self.model_canvas = FigureCanvasTkAgg(self.model_figure, master=model_tab)
-        self.model_canvas.get_tk_widget().pack(fill='both', expand=True)
+        self.model_canvas = FigureCanvasQTAgg(self.model_figure)
+        model_layout.addWidget(self.model_canvas, 1)
         self.clear_model_plot()
 
     def setup_signal_tab(self):
-        controls = ttk.Frame(self.signal_tab, style='Card.TFrame')
-        controls.pack(fill='x', pady=(0, 6))
-        self.interval_choice = ttk.Combobox(controls, width=31, state='readonly')
-        self.interval_choice.pack(side='left')
-        self.interval_choice.bind('<<ComboboxSelected>>', self.select_signal_interval)
-        self.channel_choice = ttk.Combobox(controls, width=6, state='readonly')
-        self.channel_choice.pack(side='left', padx=8)
-        self.channel_choice.bind('<<ComboboxSelected>>', self.draw_signal)
-        self.offset = ttk.Scale(controls, from_=0, to=0, command=self.draw_signal)
-        self.offset.pack(side='left', fill='x', expand=True)
+        layout = QtWidgets.QVBoxLayout(self.signal_tab)
+        controls = QtWidgets.QHBoxLayout()
+        self.interval_choice = QtWidgets.QComboBox()
+        self.interval_choice.currentIndexChanged.connect(self.select_signal_interval)
+        controls.addWidget(self.interval_choice)
+        self.channel_choice = QtWidgets.QComboBox()
+        self.channel_choice.currentIndexChanged.connect(self.draw_signal)
+        controls.addWidget(self.channel_choice)
+        self.offset = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.offset.setRange(0, 0)
+        self.offset.valueChanged.connect(self.draw_signal)
+        controls.addWidget(self.offset, 1)
+        layout.addLayout(controls)
+
         self.signal_figure = Figure(layout='constrained', facecolor=PANEL)
         self.signal_axis, self.psd_axis = self.signal_figure.subplots(2, 1)
         self.signal_axis.set(ylabel='EEG (µV)')
         self.psd_axis.set(xlabel='Frequency (Hz)', ylabel='PSD (µV²/Hz)')
         for axis in (self.signal_axis, self.psd_axis):
             style_plot(axis)
-        self.signal_canvas = FigureCanvasTkAgg(self.signal_figure, master=self.signal_tab)
-        self.signal_canvas.get_tk_widget().pack(fill='both', expand=True)
+        self.signal_canvas = FigureCanvasQTAgg(self.signal_figure)
+        layout.addWidget(self.signal_canvas, 1)
 
-    def select_signal_interval(self, _event=None, *, sample=None):
-        interval = self.recording.intervals[self.interval_choice.current()]
+    def select_signal_interval(self, _index=None, *, sample=None):
+        index = self.interval_choice.currentIndex()
+        if self.recording is None or index < 0:
+            return
+        interval = self.recording.intervals[index]
+        fs = self.recording.fs
         duration = self.training[1].duration if self.training else 4
-        self.offset.configure(to=max(0, (interval.end - interval.start) / self.recording.fs - duration))
-        first = interval.start + round(interval.trim_start * self.recording.fs) if sample is None else sample
-        self.offset.set((first - interval.start) / self.recording.fs)
+        first = interval.start + round(interval.trim_start * fs) if sample is None else sample
+        with QtCore.QSignalBlocker(self.offset):
+            self.offset.setMaximum(max(0, interval.end - interval.start - round(duration * fs)))
+            self.offset.setValue(first - interval.start)
         self.draw_signal()
 
     def draw_signal(self, *_):
-        interval_index = self.interval_choice.current()
-        channel = self.channel_choice.current()
+        interval_index = self.interval_choice.currentIndex()
+        channel = self.channel_choice.currentIndex()
         if self.recording is None or interval_index < 0 or channel < 0:
             return
         recording = self.recording
@@ -592,7 +547,7 @@ class DecoderApp:
         interval = recording.intervals[interval_index]
         settings, windows = self.training if self.training else (None, None)
         duration = windows.duration if windows is not None else 4
-        start = interval.start + round(self.offset.get() * fs)
+        start = interval.start + self.offset.value()
         stop = min(start + round(duration * fs), interval.end)
         trace = recording.samples[start:stop, channel]
         bad = recording.bad[start:stop]
@@ -632,20 +587,18 @@ class DecoderApp:
         self.psd_axis.grid(color=BORDER, linewidth=0.7)
         self.signal_canvas.draw_idle()
 
-    def open_selected_window(self, event):
-        item = self.table.identify_row(event.y)
-        if not item:
-            return
-        sample = round(float(self.table.item(item, 'values')[1]) * self.recording.fs)
+    def open_selected_window(self, row, _column):
+        sample = self.table.item(row, 1).data(QtCore.Qt.ItemDataRole.UserRole)
         for index, interval in enumerate(self.recording.intervals):
             if interval.start <= sample < interval.end:
-                self.interval_choice.current(index)
+                with QtCore.QSignalBlocker(self.interval_choice):
+                    self.interval_choice.setCurrentIndex(index)
                 self.select_signal_interval(sample=sample)
-                self.tabs.select(self.signal_tab)
+                self.tabs.setCurrentWidget(self.signal_tab)
                 return
 
     def clear_model_plot(self):
-        self.model_status.set('Run final evaluation to see the fitted weights, intercept and confusion matrix.')
+        self.model_status.setText('Run final evaluation to see the fitted weights, intercept and confusion matrix.')
         self.model_figure.clear()
         self.model_canvas.draw_idle()
 
@@ -655,7 +608,7 @@ class DecoderApp:
         weights = lda.coef_.reshape(len(channels), 2).T.ravel()
         bias = float(lda.intercept_[0])
         class_zero, class_one = self.recording.labels
-        self.model_status.set(f'Score = weighted standardized features + intercept ({bias:+.4f})'
+        self.model_status.setText(f'Score = weighted standardized features + intercept ({bias:+.4f})'
                               f'   ·   > 0: {class_one}, ≤ 0: {class_zero}')
         self.model_figure.clear()
         bar_axis, matrix_axis = self.model_figure.subplots(1, 2, width_ratios=(3, 2))
@@ -688,7 +641,7 @@ class DecoderApp:
         self.model_canvas.draw_idle()
 
     def show_input_format(self):
-        messagebox.showinfo('File format',
+        QtWidgets.QMessageBox.information(self, 'File format',
             'EEG CSV contains continuous 250 Hz data in µV. Use Fz,C3,Cz,C4,Pz,PO7,Oz,PO8 '
             'or EEG 1 through EEG 8 as headers. The optional bad column takes 1 for a marked sample and 0 otherwise.\n\n'
             'The segment CSV contains one row per condition interval. Times are measured from the first EEG sample.\n'
@@ -696,37 +649,35 @@ class DecoderApp:
             'Use any two condition names and at least three blocks. The optional split column takes train or test. '
             'The highest block ID is held out if split is omitted. Optional trim_start_s and trim_end_s control the window margins.\n\n'
             'For Shin Dataset A, select the EEG ZIP or cnt_nback.mat with mrk_nback.mat in the same folder. '
-            'Shin presets use a 50 Hz notch and a 500 µV peak-to-peak limit.', parent=self.root)
+            'Shin presets use a 50 Hz notch and a 500 µV peak-to-peak limit.')
 
     def open_demo(self):
         self.load_recording(make_demo_recording)
 
-    def open_experiment(self):
-        ExperimentDialog(self.root, self.open_experiment_recording)
-
     def open_experiment_recording(self, folder, window_seconds):
-        self.fields['window'].set(f'{window_seconds:g}')
+        self.fields['window'].setText(f'{window_seconds:g}')
         self.load_recording(load_csv_recording, folder / 'eeg.csv', folder / 'segments.csv')
 
     def reset_settings(self):
         for name, _, default in FIELDS:
             field = self.fields[name]
             value = self.recording_defaults.get(name, default)
-            if field.get() != value:
-                field.set(value)
-        if self.shrinkage.get() != 'auto':
-            self.shrinkage.set('auto')
+            with QtCore.QSignalBlocker(field):
+                field.setText(value)
+        with QtCore.QSignalBlocker(self.shrinkage):
+            self.shrinkage.setCurrentText('auto')
+        self.schedule_validation()
 
     def open_csv(self):
-        eeg = filedialog.askopenfilename(title='Select raw EEG CSV', filetypes=[('CSV', '*.csv')])
+        eeg, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'Select raw EEG CSV', '', 'CSV (*.csv)')
         if eeg:
-            intervals = filedialog.askopenfilename(title='Select segment CSV', filetypes=[('CSV', '*.csv')])
+            intervals, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'Select segment CSV', str(Path(eeg).parent), 'CSV (*.csv)')
             if intervals:
                 self.load_recording(load_csv_recording, Path(eeg), Path(intervals))
 
     def open_shin(self):
-        path = filedialog.askopenfilename(title='Shin Dataset A | EEG ZIP or cnt_nback.mat',
-                                          filetypes=[('Shin EEG', ('*.zip', '*.mat'))])
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'Shin Dataset A | EEG ZIP or cnt_nback.mat',
+                                                        '', 'Shin EEG (*.zip *.mat)')
         if path:
             self.load_recording(load_shin_recording, Path(path))
 
@@ -734,61 +685,59 @@ class DecoderApp:
         try:
             recording = loader(*paths)
         except (OSError, ValueError, KeyError, NotImplementedError, csv.Error, BadZipFile) as exc:
-            messagebox.showerror('Could not open recording', str(exc), parent=self.root)
+            QtWidgets.QMessageBox.critical(self, 'Could not open recording', str(exc))
             return
         self.recording = None
         defaults = {'notch': '50', 'peak': '500'} if recording.channels == SHIN_CHANNELS else {'notch': '60', 'peak': '200'}
         for name, value in defaults.items():
-            if self.fields[name].get() == self.recording_defaults[name]:
-                self.fields[name].set(value)
+            if self.fields[name].text() == self.recording_defaults[name]:
+                self.fields[name].setText(value)
         self.recording_defaults = defaults
         self.recording = recording
-        self.caption.set(' vs '.join(recording.labels))
-        self.source.set(f'{recording.source}  ·  {recording.fs} Hz  ·  {", ".join(recording.channels)}')
+        labels = ' vs '.join(recording.labels)
+        self.source.setText(f'{labels}  ·  {recording.source}  ·  {recording.fs} Hz  ·  {", ".join(recording.channels)}')
         self.schedule_validation()
         names = [f'{i + 1:02}  ·  Block {it.block}  ·  {recording.labels[it.label]}  ·  {it.start / recording.fs:.1f}s'
                  for i, it in enumerate(recording.intervals)]
-        self.interval_choice.configure(values=names)
-        self.channel_choice.configure(values=recording.channels)
-        self.interval_choice.current(0)
-        self.channel_choice.current(0)
+        with QtCore.QSignalBlocker(self.interval_choice), QtCore.QSignalBlocker(self.channel_choice):
+            self.interval_choice.clear()
+            self.interval_choice.addItems(names)
+            self.channel_choice.clear()
+            self.channel_choice.addItems(recording.channels)
         self.select_signal_interval()
-        self.tabs.select(self.signal_tab)
+        self.tabs.setCurrentWidget(self.signal_tab)
 
     def schedule_validation(self, *_):
         if self.recording is None:
             return
-        if self.pending is not None:
-            self.root.after_cancel(self.pending)
         self.training = None
         self.spectra_by_start.clear()
-        self.final_button.configure(state='disabled')
-        self.validation.set('Calculating…')
-        self.final.set('Run after choosing the analysis settings.')
-        self.details.set('Window predictions')
-        self.table.delete(*self.table.get_children())
+        self.final_button.setEnabled(False)
+        self.validation.setText('Calculating…')
+        self.final.setText('Run after choosing the analysis settings.')
+        self.details.setText('Window predictions')
+        self.table.setRowCount(0)
         self.clear_model_plot()
-        self.pending = self.root.after(300, self.run_validation)
+        self.validation_timer.start()
 
     def run_validation(self):
-        self.pending = None
         try:
-            values = {key: float(field.get()) for key, field in self.fields.items()}
-            shrinkage = self.shrinkage.get().strip().lower()
+            values = {key: float(field.text()) for key, field in self.fields.items()}
+            shrinkage = self.shrinkage.currentText().strip().lower()
             settings = Settings(**values, shrinkage=shrinkage if shrinkage == 'auto' else float(shrinkage))
             training = extract_windows(self.recording, settings)
             predicted = validate_model(self.recording, settings, training)
         except ValueError as exc:
-            self.validation.set(str(exc))
+            self.validation.setText(str(exc))
             self.draw_signal()
             return
         self.training = (settings, training)
-        self.validation.set(result_summary(training, predicted, self.recording.labels))
+        self.validation.setText(result_summary(training, predicted, self.recording.labels))
         self.show_results('Cross-validation', training, predicted)
-        interval = self.recording.intervals[self.interval_choice.current()]
-        start = interval.start + round(self.offset.get() * self.recording.fs)
+        interval = self.recording.intervals[self.interval_choice.currentIndex()]
+        start = interval.start + self.offset.value()
         self.select_signal_interval(sample=start)
-        self.final_button.configure(state='normal')
+        self.final_button.setEnabled(True)
 
     def run_final(self):
         settings, training = self.training
@@ -798,30 +747,27 @@ class DecoderApp:
             predicted = model.predict(test.features)
             scores = model.decision_function(test.features)
         except ValueError as exc:
-            self.final.set(str(exc))
+            self.final.setText(str(exc))
             return
-        self.final.set(result_summary(test, predicted, self.recording.labels))
+        self.final.setText(result_summary(test, predicted, self.recording.labels))
         self.show_results('Final evaluation', test, predicted, scores)
         self.draw_model_plot(model, test, predicted)
-        self.tabs.select(self.results_tab)
+        self.tabs.setCurrentWidget(self.results_tab)
 
     def show_results(self, title, windows, predicted, scores=None):
-        self.details.set(f'{title}   ·   Double-click a row to inspect the signal and PSD.')
-        self.table.delete(*self.table.get_children())
+        self.details.setText(f'{title}   ·   Double-click a row to inspect the signal and PSD.')
+        self.table.setRowCount(0)
+        self.table.setRowCount(len(predicted))
         rows = zip(windows.blocks, windows.starts, windows.labels, predicted, windows.spectra)
         for index, (block, start, label, prediction, spectrum) in enumerate(rows):
             self.spectra_by_start[round(start * self.recording.fs)] = (windows.frequencies, spectrum)
             score = f'{scores[index]:+.4f}' if scores is not None else ''
-            self.table.insert('', 'end', values=(block, f'{start:.3f}', f'{start + windows.duration:.3f}',
-                              self.recording.labels[label], self.recording.labels[prediction],
-                              score, 'Yes' if label == prediction else 'No'))
-
-
-def main():
-    root = tk.Tk()
-    DecoderApp(root)
-    root.mainloop()
-
-
-if __name__ == '__main__':
-    main()
+            values = (str(block), f'{start:.3f}', f'{start + windows.duration:.3f}',
+                      self.recording.labels[label], self.recording.labels[prediction], score,
+                      'Yes' if label == prediction else 'No')
+            for column, value in enumerate(values):
+                item = QtWidgets.QTableWidgetItem(value)
+                item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                if column == 1:
+                    item.setData(QtCore.Qt.ItemDataRole.UserRole, round(start * self.recording.fs))
+                self.table.setItem(index, column, item)

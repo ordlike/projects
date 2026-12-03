@@ -8,7 +8,9 @@ from datetime import datetime
 from fractions import Fraction
 from math import ceil
 from pathlib import Path
+import sys
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from time import monotonic
 
 import numpy as np
@@ -17,10 +19,15 @@ import pyqtgraph as pg
 from pylsl import StreamInlet, local_clock, proc_clocksync, resolve_byprop
 from scipy import signal
 
-from unicorn_workload import (
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.unicorn_workload import (
     AUX_CHANNELS, CHANNEL_LABELS, CHANNELS, CONDITIONS, RECORDING_CATALOG, WINDOW_SECONDS,
     WorkloadPanel, log_power, welch_bands,
 )
+from eeg_lab.eeg_decoder import DecoderPanel
+from eeg_lab.eeg_experiment import ExperimentDialog, SharedLslSource
 
 
 DEFAULT_STREAM = "Unicorn"
@@ -43,7 +50,10 @@ ALERT = "#ffc38b"
 RECORD_COLOR = "#ff9b99"
 
 STYLE = """
-QMainWindow { background: #0f1821; }
+QMainWindow, QTabWidget::pane, QScrollArea { background: #0f1821; }
+QTabWidget::pane { border: 1px solid #2b3b49; }
+QGroupBox { border: 1px solid #2b3b49; border-radius: 6px; margin-top: 11px; padding-top: 6px; }
+QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #9dafbf; }
 QWidget { color: #e5edf4; font-family: "Malgun Gothic"; font-size: 12px; }
 QFrame#card { background: #14212c; border: 1px solid #2b3b49; border-radius: 9px; }
 QLabel#title { font-size: 26px; font-weight: 700; }
@@ -142,6 +152,19 @@ class LslReceiver(QtCore.QThread):
     def __init__(self, stream_name, parent=None):
         super().__init__(parent)
         self.stream_name = stream_name
+        self.listener_lock = Lock()
+        self.listener = None
+
+    def subscribe(self, listener):
+        with self.listener_lock:
+            if self.listener is not None:
+                raise RuntimeError("An experiment is already using the live EEG stream.")
+            self.listener = listener
+
+    def unsubscribe(self, listener):
+        with self.listener_lock:
+            if self.listener == listener:
+                self.listener = None
 
     def run(self):
         inlet = None
@@ -166,9 +189,12 @@ class LslReceiver(QtCore.QThread):
             while not self.isInterruptionRequested():
                 samples, timestamps = inlet.pull_chunk(timeout=0.10, max_samples=512)
                 if samples:
-                    self.batch_received.emit(
-                        np.asarray(samples, dtype=np.float64), np.asarray(timestamps, dtype=np.float64)
-                    )
+                    data = np.asarray(samples, dtype=np.float64)
+                    times = np.asarray(timestamps, dtype=np.float64)
+                    with self.listener_lock:
+                        if self.listener is not None:
+                            self.listener(data, times)
+                    self.batch_received.emit(data, times)
         except (RuntimeError, OSError, ValueError) as error:
             if not self.isInterruptionRequested():
                 self.failed.emit(str(error))
@@ -640,13 +666,14 @@ def field(label, control):
 
 
 class PlotterWindow(QtWidgets.QMainWindow):
-    def __init__(self, stream_name, catalog_path=RECORDING_CATALOG):
+    def __init__(self, stream_name, catalog_path=RECORDING_CATALOG, *, auto_connect=True):
         super().__init__()
-        self.setWindowTitle("Unicorn EEG Plotter")
+        self.setWindowTitle("Unicorn EEG Lab")
         self.resize(1370, 890)
         self.setMinimumSize(980, 660)
 
         self.receiver = None
+        self.experiment = None
         self.recording_preview = None
         self.close_after_preview = False
         self.connected = False
@@ -674,8 +701,16 @@ class PlotterWindow(QtWidgets.QMainWindow):
         self.record_deadline_timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
         self.record_deadline_timer.timeout.connect(self.schedule_record_deadline)
 
+        self.pages = QtWidgets.QTabWidget()
+        self.setCentralWidget(self.pages)
         center = QtWidgets.QWidget()
-        self.setCentralWidget(center)
+        self.pages.addTab(center, "Live EEG")
+        self.decoding = DecoderPanel()
+        self.pages.addTab(self.decoding, "Decoding")
+        run = QtWidgets.QPushButton("Run experiment")
+        run.setObjectName("primary")
+        run.clicked.connect(self.open_experiment)
+        self.pages.setCornerWidget(run)
         body = QtWidgets.QVBoxLayout(center)
         body.setContentsMargins(18, 14, 18, 16)
         body.setSpacing(10)
@@ -801,7 +836,33 @@ class PlotterWindow(QtWidgets.QMainWindow):
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.render_frame)
         self.timer.start(120)
-        QtCore.QTimer.singleShot(0, self.toggle_receiver)
+        if auto_connect:
+            QtCore.QTimer.singleShot(0, self.toggle_receiver)
+
+    def open_experiment(self):
+        if self.experiment is not None:
+            self.experiment.raise_()
+            return
+        dialog = ExperimentDialog(self, self.open_experiment_recording, self.session_source)
+        self.experiment = dialog
+        dialog.finished.connect(self.experiment_closed)
+        dialog.open()
+
+    def experiment_closed(self):
+        self.experiment.deleteLater()
+        self.experiment = None
+
+    def session_source(self):
+        receiver = self.receiver
+        if receiver is None or not self.connected or not self.connection_button.isEnabled():
+            raise ValueError("Connect Unicorn LSL on the Live EEG tab first, or choose another EEG source.")
+        if self.input_channels != len(CHANNELS) + len(AUX_CHANNELS) or self.input_rate != UNICORN_RATE:
+            raise ValueError("In Unicorn LSL, enable all signals in one 17-channel, 250 Hz stream.")
+        return receiver.stream_name, lambda: SharedLslSource(receiver)
+
+    def open_experiment_recording(self, folder, window_seconds):
+        self.pages.setCurrentWidget(self.decoding)
+        self.decoding.open_experiment_recording(folder, window_seconds)
 
     def set_status(self, text, color):
         if self.status.text() != text:
@@ -1159,6 +1220,10 @@ class PlotterWindow(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(0, self.close)
 
     def closeEvent(self, event):
+        if self.experiment is not None:
+            self.experiment.reject()
+            event.ignore()
+            return
         if self.recording_preview is not None:
             self.close_after_preview = True
             event.ignore()
@@ -1203,6 +1268,8 @@ class PlotterWindow(QtWidgets.QMainWindow):
 
 def create_application():
     app = QtWidgets.QApplication([])
+    app.setOrganizationName("Unicorn EEG Lab")
+    app.setApplicationName("Unicorn EEG Lab")
     app.setStyle("Fusion")
     palette = app.palette()
     for role in (
@@ -1211,6 +1278,7 @@ def create_application():
         QtGui.QPalette.ColorRole.ButtonText,
     ):
         palette.setColor(role, QtGui.QColor("#e5edf4"))
+    palette.setColor(QtGui.QPalette.ColorRole.Window, QtGui.QColor("#0f1821"))
     palette.setColor(QtGui.QPalette.ColorRole.Base, QtGui.QColor("#1c2c39"))
     palette.setColor(QtGui.QPalette.ColorRole.Button, QtGui.QColor("#1c2c39"))
     app.setPalette(palette)
@@ -1222,10 +1290,15 @@ def create_application():
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--stream", default=DEFAULT_STREAM, help="Unicorn LSL Streamname")
+    parser.add_argument("--no-connect", action="store_true", help="Wait for a manual connection")
     args = parser.parse_args()
 
     app = create_application()
-    window = PlotterWindow(args.stream)
+    catalog = RECORDING_CATALOG
+    if getattr(sys, "frozen", False):
+        data = QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.StandardLocation.AppLocalDataLocation)
+        catalog = Path(data) / "unicorn_recordings.sqlite3"
+    window = PlotterWindow(args.stream, catalog, auto_connect=not args.no_connect)
     window.show()
     return app.exec()
 

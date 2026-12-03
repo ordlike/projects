@@ -7,15 +7,13 @@ import random
 import tempfile
 import threading
 import time
-import tkinter as tk
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from queue import Empty, SimpleQueue
-from tkinter import filedialog, messagebox, ttk
+from queue import Empty, Full, Queue, SimpleQueue
 
 import numpy as np
-from PIL import Image, ImageTk
+from PySide6 import QtCore, QtGui, QtWidgets
 
 
 FS = 250
@@ -274,38 +272,48 @@ class UnicornSource:
                 self.board.release_session()
 
 
-class LslSource:
-    """Read the same all-signals stream used by the Unicorn EEG Plotter."""
+class SharedLslSource:
+    """Subscribe to unfiltered batches from the plotter's existing LSL inlet."""
 
-    def __init__(self, name, now):
-        self.name = name
-        self.now = now
-        self.inlet = None
+    def __init__(self, receiver):
+        self.receiver = receiver
+        self.batches = Queue(maxsize=512)
+        self.overflow = threading.Event()
 
     def start(self):
-        from pylsl import StreamInlet, local_clock, proc_clocksync, resolve_byprop
+        from pylsl import local_clock
 
-        matching = resolve_byprop('name', self.name, minimum=1, timeout=5.0)
-        if not matching:
-            raise RuntimeError(f'LSL stream {self.name!r} was not found. Start Unicorn LSL and check its stream name.')
-        if len(matching) != 1:
-            raise RuntimeError('More than one LSL stream has that name. Give the headset stream a unique name.')
-        stream = matching[0]
-        if stream.channel_count() != 17 or not math.isclose(stream.nominal_srate(), FS):
-            raise ValueError('In Unicorn LSL, enable all signals in one 17-channel, 250 Hz stream.')
-        self.inlet = StreamInlet(stream, max_buflen=5, processing_flags=proc_clocksync)
-        self.inlet.open_stream(timeout=3.0)
-        clock_pairs = [(local_clock(), self.now(), local_clock()) for _ in range(5)]
+        clock_pairs = [(local_clock(), time.time(), local_clock()) for _ in range(5)]
         before, wall, after = min(clock_pairs, key=lambda pair: pair[2] - pair[0])
         self.offset = wall - (before + after) / 2
+        self.receiver.subscribe(self.receive)
+
+    def receive(self, samples, timestamps):
+        try:
+            self.batches.put_nowait((samples, timestamps))
+        except Full:
+            self.overflow.set()
 
     def read(self):
-        rows, timestamps = self.inlet.pull_chunk(timeout=0.0, max_samples=512)
-        data = np.asarray(rows, dtype=float).reshape(-1, 17)
+        if self.overflow.is_set():
+            raise RuntimeError('The EEG capture fell behind the live stream.')
+        batches = []
+        while True:
+            try:
+                batches.append(self.batches.get_nowait())
+            except Empty:
+                break
+        if batches:
+            samples, timestamps = zip(*batches)
+            data = np.concatenate(samples)
+            times = np.concatenate(timestamps) + self.offset
+        else:
+            data = np.empty((0, 17))
+            times = np.empty(0)
         counters = data[:, 15]
         if not np.isfinite(counters).all() or np.any(counters != np.rint(counters)):
             raise RuntimeError('Unicorn LSL sent invalid sample counters.')
-        return Batch(data[:, :8], data[:, 16] == 1, np.asarray(timestamps) + self.offset,
+        return Batch(data[:, :8], data[:, 16] == 1, times,
                      counters.astype(np.int64), np.zeros(len(data), dtype=int))
 
     def marker(self, value):
@@ -313,8 +321,7 @@ class LslSource:
         pass
 
     def close(self):
-        if self.inlet is not None:
-            self.inlet.close_stream()
+        self.receiver.unsubscribe(self.receive)
 
 
 class SyntheticSource:
@@ -373,7 +380,10 @@ class VideoPlayer:
         image, self.presented_pts = self.pending
         self.pending = None
         self.last_frame_at = time.perf_counter()
-        return Image.frombytes('RGB', image.get_size(), bytes(image.to_bytearray()[0]))
+        width, height = image.get_size()
+        stride = image.get_linesizes()[0]
+        return QtGui.QImage(bytes(image.to_bytearray()[0]), width, height, stride,
+                            QtGui.QImage.Format.Format_RGB888).copy()
 
     def elapsed(self):
         return time.perf_counter() - self.first_host if self.first_host is not None else 0.0
@@ -565,141 +575,222 @@ def export_session(folder, capture, events, origin, window_samples, info):
     return len(segments), len(windows)
 
 
-class ExperimentDialog:
-    def __init__(self, parent, open_recording):
+class StimulusScreen(QtWidgets.QDialog):
+    def __init__(self, experiment):
+        super().__init__(experiment)
+        self.experiment = experiment
+        self.setWindowTitle('EEG stimulus')
+        self.setWindowModality(QtCore.Qt.WindowModality.ApplicationModal)
+        self.setStyleSheet('QDialog { background: #10151d; } QLabel { color: #f7f7f7; }')
+        self.pages = QtWidgets.QStackedLayout(self)
+        self.pages.setContentsMargins(0, 0, 0, 0)
+        cues = QtWidgets.QWidget()
+        layout = QtWidgets.QGridLayout(cues)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        for row, stretch in enumerate((22, 52, 2, 12, 12)):
+            layout.setRowStretch(row, stretch)
+        for column, stretch in enumerate((8, 84, 8)):
+            layout.setColumnStretch(column, stretch)
+        self.display = QtWidgets.QLabel(alignment=QtCore.Qt.AlignmentFlag.AlignCenter, wordWrap=True,
+                                        textFormat=QtCore.Qt.TextFormat.PlainText)
+        self.display.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Ignored)
+        self.hint = QtWidgets.QLabel(alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.hint.setStyleSheet('color: #c2d0e0; font-size: 24pt;')
+        layout.addWidget(self.display, 1, 1)
+        layout.addWidget(self.hint, 3, 1)
+        self.pages.addWidget(cues)
+        self.video = QtWidgets.QLabel(alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.video.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Ignored)
+        self.pages.addWidget(self.video)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+
+    def render(self, title, size, hint):
+        self.display.setStyleSheet(f'font-size: {size}pt;')
+        self.display.setText(title)
+        self.hint.setText(hint)
+        self.pages.setCurrentIndex(0)
+        self.display.repaint()
+        self.hint.repaint()
+
+    def show_frame(self, frame):
+        pixmap = QtGui.QPixmap.fromImage(frame)
+        self.pages.setCurrentWidget(self.video)
+        self.video.setPixmap(pixmap.scaled(self.size(), QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                                          QtCore.Qt.TransformationMode.SmoothTransformation))
+        self.video.repaint()
+
+    def keyPressEvent(self, event):
+        if not event.isAutoRepeat() and self.experiment.on_key(event.text().lower()):
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def reject(self):
+        self.experiment.abort()
+
+
+class ExperimentDialog(QtWidgets.QDialog):
+    def __init__(self, parent, open_recording, live_source):
+        super().__init__(parent)
         self.open_recording = open_recording
-        self.window = tk.Toplevel(parent)
-        self.window.title('EEG Lab | Run experiment')
-        self.window.transient(parent)
-        self.window.protocol('WM_DELETE_WINDOW', self.close)
-        self.window.grab_set()
+        self.live_source = live_source
+        self.setWindowTitle('Run experiment')
+        self.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        self.resize(720, 360)
         self.screen = None
         self.capture = None
-        self.timer = None
-        self.video_after = None
         self.player = None
         self.clip_id = None
         self.state = 'idle'
         self.result = None
-        self.variables = {}
-        frame = ttk.Frame(self.window, padding=(20, 16))
-        frame.pack(fill='both', expand=True)
-        frame.columnconfigure(1, weight=1)
-        ttk.Label(frame, text='Run experiment', style='Section.TLabel').grid(row=0, column=0, columnspan=3, sticky='w', pady=(0, 10))
-        self.task_mode = tk.StringVar(master=self.window, value=INTERACTIVE)
-        ttk.Label(frame, text='Task source').grid(row=1, column=0, sticky='w')
-        mode = ttk.Combobox(frame, textvariable=self.task_mode, values=TASK_MODES, state='readonly', width=33)
-        mode.grid(row=1, column=1, sticky='ew', pady=(0, 4))
-        mode.bind('<<ComboboxSelected>>', self.update_video_form)
+        self.mode_name = None
+        self.stage_timer = QtCore.QTimer(self, singleShot=True, timerType=QtCore.Qt.TimerType.PreciseTimer)
+        self.stage_timer.timeout.connect(self.advance)
+        self.completion_timer = QtCore.QTimer(self, singleShot=True, interval=550)
+        self.completion_timer.timeout.connect(lambda: self.finish(True))
+        self.video_timer = QtCore.QTimer(self, interval=10, timerType=QtCore.Qt.TimerType.PreciseTimer)
+        self.video_timer.timeout.connect(self.poll_video)
+        self.ready_timer = QtCore.QTimer(self, interval=50)
+        self.ready_timer.timeout.connect(self.wait_ready)
+        self.save_timer = QtCore.QTimer(self, interval=100)
+        self.save_timer.timeout.connect(self.check_save)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 16)
+        form = QtWidgets.QGridLayout()
+        form.setColumnStretch(1, 1)
+        layout.addLayout(form)
+        self.task_mode = QtWidgets.QComboBox()
+        self.task_mode.addItems(TASK_MODES)
+        form.addWidget(QtWidgets.QLabel('Task source'), 0, 0)
+        form.addWidget(self.task_mode, 0, 1)
+        self.mode = QtWidgets.QComboBox()
+        for label, value in (('Current Unicorn LSL connection', 'lsl'), ('Direct Unicorn', 'unicorn'),
+                             ('Synthetic rehearsal', 'synthetic')):
+            self.mode.addItem(label, value)
+        form.addWidget(QtWidgets.QLabel('EEG source'), 1, 0)
+        form.addWidget(self.mode, 1, 1)
         fields = (('subject', 'Participant code', 'P001'), ('serial', 'Unicorn serial (optional)', ''),
-                  ('stream', 'LSL stream name', 'Unicorn'), ('video', 'Intro placeholder (s)', '8'),
-                  ('chunk', 'EEG window length (s)', '4'), ('folder', 'Output folder', str(Path.home() / 'EEG-sessions')))
+                  ('video', 'Intro placeholder (s)', '8'), ('chunk', 'EEG window length (s)', '4'),
+                  ('folder', 'Output folder', str(Path.home() / 'EEG-sessions')))
+        self.fields = {}
         for row, (name, label, value) in enumerate(fields, start=2):
-            variable = tk.StringVar(master=self.window, value=value)
-            self.variables[name] = variable
-            ttk.Label(frame, text=label).grid(row=row, column=0, sticky='w', pady=4, padx=(0, 10))
-            entry = ttk.Entry(frame, textvariable=variable, width=41)
-            entry.grid(row=row, column=1, sticky='ew')
-            if name == 'video':
-                self.intro_entry = entry
-        ttk.Button(frame, text='Browse', command=self.choose_folder).grid(row=7, column=2, padx=(6, 0))
-        self.mode = tk.StringVar(master=self.window, value='unicorn')
-        ttk.Label(frame, text='EEG source').grid(row=8, column=0, sticky='w')
-        acquisition = ttk.Frame(frame)
-        acquisition.grid(row=8, column=1, columnspan=2, sticky='w', pady=6)
-        for label, value in (('Direct Unicorn', 'unicorn'), ('Unicorn LSL', 'lsl'), ('Synthetic rehearsal', 'synthetic')):
-            ttk.Radiobutton(acquisition, text=label, variable=self.mode, value=value).pack(side='left', padx=(0, 8))
-        self.video_form = ttk.LabelFrame(frame, text='Video files & timing', padding=(10, 7))
-        self.video_form.grid(row=9, column=0, columnspan=3, sticky='ew', pady=(0, 7))
-        self.video_form.columnconfigure(1, weight=1)
-        self.clip_variables, self.clip_widgets = {}, {}
+            entry = QtWidgets.QLineEdit(value)
+            self.fields[name] = entry
+            form.addWidget(QtWidgets.QLabel(label), row, 0)
+            form.addWidget(entry, row, 1)
+        folder = QtWidgets.QPushButton('Browse')
+        folder.clicked.connect(self.choose_folder)
+        form.addWidget(folder, 6, 2)
+
+        self.video_form = QtWidgets.QGroupBox('Video files & timing')
+        self.video_grid = QtWidgets.QGridLayout(self.video_form)
+        self.video_grid.setColumnStretch(1, 1)
+        layout.addWidget(self.video_form)
+        self.clips_inputs = {}
         for clip in range(6):
-            text = 'Full session video' if clip == 0 else f'Block {clip} video'
-            variable, widgets = self.file_row(clip, text, [('Video', ('*.mp4', '*.mov', '*.mkv', '*.avi', '*.webm'))])
-            self.clip_variables[clip], self.clip_widgets[clip] = variable, widgets
-        self.timeline, _ = self.file_row(6, 'Condition timeline CSV', [('CSV', '*.csv')])
-        self.stimulus, self.stimulus_widgets = self.file_row(7, '3-back stimulus CSV (optional)', [('CSV', '*.csv')])
-        ttk.Button(self.video_form, text='Save timeline template', command=self.timeline_template).grid(row=8, column=0, columnspan=2, sticky='w', pady=(6, 3))
-        self.video_help = tk.StringVar(master=self.window)
-        ttk.Label(self.video_form, textvariable=self.video_help, wraplength=540, style='Card.TLabel').grid(
-            row=9, column=0, columnspan=3, sticky='w')
+            label = 'Full session video' if clip == 0 else f'Block {clip} video'
+            self.clips_inputs[clip] = self.file_row(clip, label, 'Video (*.mp4 *.mov *.mkv *.avi *.webm)')
+        self.timeline, _ = self.file_row(6, 'Condition timeline CSV', 'CSV (*.csv)')
+        self.stimulus, self.stimulus_widgets = self.file_row(7, '3-back stimulus CSV (optional)', 'CSV (*.csv)')
+        template = QtWidgets.QPushButton('Save timeline template')
+        template.clicked.connect(self.timeline_template)
+        self.video_grid.addWidget(template, 8, 0, 1, 2, QtCore.Qt.AlignmentFlag.AlignLeft)
+        self.video_help = QtWidgets.QLabel(wordWrap=True)
+        self.video_grid.addWidget(self.video_help, 9, 0, 1, 3)
+
+        self.status = QtWidgets.QLabel(wordWrap=True)
+        self.status.setObjectName('muted')
+        layout.addWidget(self.status)
+        actions = QtWidgets.QHBoxLayout()
+        self.start_button = QtWidgets.QPushButton('Start experiment', clicked=self.start)
+        self.start_button.setObjectName('primary')
+        actions.addWidget(self.start_button)
+        actions.addWidget(QtWidgets.QPushButton('Close / Stop', clicked=self.reject))
+        self.analysis_button = QtWidgets.QPushButton('Analyze session', clicked=self.analyze)
+        self.analysis_button.setEnabled(False)
+        actions.addWidget(self.analysis_button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        layout.addStretch()
+        self.task_mode.currentTextChanged.connect(self.update_video_form)
+        self.mode.currentIndexChanged.connect(self.update_source)
         self.update_video_form()
+        self.update_source()
 
-        self.status = tk.StringVar(master=self.window, value='Pair the headset before starting. Press Esc to stop and save.')
-        ttk.Label(frame, textvariable=self.status, wraplength=540, style='Muted.TLabel').grid(row=10, column=0, columnspan=3, sticky='w', pady=8)
-        actions = ttk.Frame(frame)
-        actions.grid(row=11, column=0, columnspan=3, sticky='w')
-        self.start_button = ttk.Button(actions, text='Start experiment', command=self.start, style='Accent.TButton')
-        self.start_button.pack(side='left')
-        ttk.Button(actions, text='Close / Stop', command=self.close).pack(side='left', padx=6)
-        self.analysis_button = ttk.Button(actions, text='Analyze session', state='disabled', command=self.analyze)
-        self.analysis_button.pack(side='left')
-
-    def file_row(self, row, label, types):
-        variable = tk.StringVar(master=self.window)
+    def file_row(self, row, label, file_filter):
+        entry = QtWidgets.QLineEdit()
 
         def browse():
-            path = filedialog.askopenfilename(parent=self.window, title=label, filetypes=types + [('All files', '*')])
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, label, entry.text(), f'{file_filter};;All files (*)')
             if path:
-                variable.set(path)
+                entry.setText(path)
 
-        widgets = (ttk.Label(self.video_form, text=label, style='Card.TLabel'),
-                   ttk.Entry(self.video_form, textvariable=variable, width=37),
-                   ttk.Button(self.video_form, text='Browse', command=browse))
+        widgets = (QtWidgets.QLabel(label), entry, QtWidgets.QPushButton('Browse', clicked=browse))
         for column, widget in enumerate(widgets):
-            widget.grid(row=row, column=column, sticky='ew', padx=(0, 6), pady=2)
-        return variable, widgets
+            self.video_grid.addWidget(widget, row, column)
+        return entry, widgets
 
-    def update_video_form(self, _event=None):
-        selected = self.task_mode.get()
-        native = selected == INTERACTIVE
-        self.intro_entry.configure(state='normal' if native else 'disabled')
-        if native:
-            self.video_form.grid_remove()
+    def update_source(self):
+        mode = self.mode.currentData()
+        self.fields['serial'].setEnabled(mode == 'unicorn')
+        if self.state != 'idle' or self.result is not None:
             return
-        self.video_form.grid()
+        hints = {
+            'lsl': 'Connect the 17-channel, 250 Hz Unicorn LSL stream on the Live EEG tab before starting.',
+            'unicorn': 'Pair the headset before starting. Press Esc during the experiment to stop and save.',
+            'synthetic': 'No headset is required. Rehearsals without video run at 10× speed.',
+        }
+        self.status.setText(hints[mode])
+
+    def update_video_form(self):
+        selected = self.task_mode.currentText()
+        native = selected == INTERACTIVE
+        self.fields['video'].setEnabled(native)
+        self.video_form.setVisible(not native)
         custom = selected == CUSTOM
-        self.video_form.configure(text='Task schedule' if custom else 'Video files & timing')
+        self.video_form.setTitle('Task schedule' if custom else 'Video files & timing')
         for widget in self.stimulus_widgets:
-            if custom:
-                widget.grid_remove()
-            else:
-                widget.grid()
-        for clip, widgets in self.clip_widgets.items():
+            widget.setVisible(not custom)
+        for clip, (_, widgets) in self.clips_inputs.items():
             for widget in widgets:
-                if not custom and (clip == 0) == (selected == SINGLE_VIDEO):
-                    widget.grid()
-                else:
-                    widget.grid_remove()
+                widget.setVisible(not custom and (clip == 0) == (selected == SINGLE_VIDEO))
         if custom:
-            self.video_help.set('Save a template to edit the two labels, cue text, timings and held-out block. '
-                                'A blank cue displays the condition name, or a fixation cross for Rest.')
+            text = ('Edit the template to change the two labels, cue text, timings and held-out block. '
+                    'A blank cue displays the condition name or a fixation cross for Rest.')
         else:
             timing = ('Times are relative to the start of the video.' if selected == SINGLE_VIDEO else
                       'Times restart at zero for each clip. The app adds a 15 s break between clips.')
-            self.video_help.set(timing + ' Leave a video blank for a placeholder. A stimulus CSV uses block,onset_s,number.')
+            text = timing + ' Leave a video blank for a placeholder. A stimulus CSV uses block,onset_s,number.'
+        self.video_help.setText(text)
 
     def timeline_template(self):
-        path = filedialog.asksaveasfilename(parent=self.window, title='Save timeline CSV', initialfile='video-timeline.csv',
-                                            defaultextension='.csv', filetypes=[('CSV', '*.csv')], confirmoverwrite=True)
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Save timeline CSV', 'video-timeline.csv', 'CSV (*.csv)')
         if not path:
             return
         try:
-            intervals = default_video_intervals(self.task_mode.get())
-            write_csv(Path(path), (*TIMELINE_FIELDS, 'cue'),
+            path = Path(path)
+            if not path.suffix:
+                path = path.with_suffix('.csv')
+            intervals = default_video_intervals(self.task_mode.currentText())
+            write_csv(path, (*TIMELINE_FIELDS, 'cue'),
                       ((item.block, item.condition, item.start, item.end, 'test' if item.block == 5 else 'train',
                         *item.trims, item.cue) for item in intervals))
         except OSError as exc:
-            messagebox.showerror('Could not save timeline', str(exc), parent=self.window)
+            QtWidgets.QMessageBox.critical(self, 'Could not save timeline', str(exc))
 
     def choose_folder(self):
-        path = filedialog.askdirectory(parent=self.window, title='Select output folder')
+        path = QtWidgets.QFileDialog.getExistingDirectory(self, 'Select output folder', self.fields['folder'].text())
         if path:
-            self.variables['folder'].set(path)
+            self.fields['folder'].setText(path)
 
     def start(self):
-        values = {key: var.get().strip() for key, var in self.variables.items()}
-        task = self.task_mode.get()
+        if self.state != 'idle':
+            return
+        values = {key: field.text().strip() for key, field in self.fields.items()}
+        task = self.task_mode.currentText()
+        mode = self.mode.currentData()
         seed = random.SystemRandom().randrange(2**32)
         try:
             video = float(values['video']) if task == INTERACTIVE else 0
@@ -708,8 +799,7 @@ class ExperimentDialog:
                 raise ValueError('Use 0–3600 s for the intro and 2–16 s for EEG windows.')
             if not values['folder']:
                 raise ValueError('Select an output folder.')
-            if self.mode.get() == 'lsl' and not values['stream']:
-                raise ValueError('Enter the stream name shown in Unicorn LSL.')
+            stream, shared_factory = self.live_source() if mode == 'lsl' else (None, None)
             clips = {}
             if task == INTERACTIVE:
                 stages, labels, test_block = make_protocol(seed, video), CONDITIONS, 5
@@ -718,7 +808,7 @@ class ExperimentDialog:
                 stimuli = self.optional_file(self.stimulus) if task != CUSTOM else None
                 stages, labels, test_block = timeline_protocol(task, timeline, stimuli)
                 relevant = set(stage.clip for stage in stages if stage.clip is not None)
-                clips = {i: self.optional_file(self.clip_variables[i]) for i in relevant}
+                clips = {i: self.optional_file(self.clips_inputs[i][0]) for i in relevant}
                 if any(clips.values()) and timeline is None:
                     raise ValueError('Select a condition timeline CSV for video playback. Save a template to get started.')
             base = Path(values['folder']).expanduser()
@@ -727,14 +817,14 @@ class ExperimentDialog:
             folder = Path(tempfile.mkdtemp(prefix=stamp, dir=base))
             journal = (folder / 'events.csv').open('w', newline='', encoding='utf-8')
         except (OSError, TypeError, AttributeError, ValueError, csv.Error) as exc:
-            messagebox.showerror('Experiment settings', str(exc), parent=self.window)
+            QtWidgets.QMessageBox.critical(self, 'Experiment settings', str(exc))
             return
 
         self.folder, self.journal = folder, journal
         self.event_writer = csv.DictWriter(journal, fieldnames=EVENT_FIELDS)
         self.event_writer.writeheader()
         self.journal.flush()
-        self.mode_name = self.mode.get()
+        self.mode_name = mode
         self.labels = labels
         self.clips = clips
         self.has_video = any(clips.values())
@@ -754,23 +844,23 @@ class ExperimentDialog:
                      'serial': values['serial'], 'intro_placeholder_s': video, 'speed': self.rate,
                      'task_source': task, 'video_playback': self.has_video,
                      'conditions': list(labels), 'test_block': test_block,
-                     'lsl_stream': values['stream'] if self.mode_name == 'lsl' else None,
+                     'lsl_stream': stream,
                      'clips': {clip: path.name if path else None for clip, path in clips.items()}}
         factories = {'synthetic': lambda: SyntheticSource(self.now), 'unicorn': lambda: UnicornSource(values['serial']),
-                     'lsl': lambda: LslSource(values['stream'], self.now)}
+                     'lsl': shared_factory}
         factory = factories[self.mode_name]
         self.capture = Capture(folder / 'eeg.csv', factory)
         self.state = 'connecting'
-        self.status.set('Waiting for EEG samples…')
-        self.start_button.configure(state='disabled')
-        self.analysis_button.configure(state='disabled')
+        self.status.setText('Waiting for EEG samples…')
+        self.start_button.setEnabled(False)
+        self.analysis_button.setEnabled(False)
         threading.Thread(target=self.capture.run, daemon=True).start()
         self.ready_deadline = time.perf_counter() + 30
-        self.window.after(50, self.wait_ready)
+        self.ready_timer.start()
 
     @staticmethod
     def optional_file(variable):
-        name = variable.get().strip()
+        name = variable.text().strip()
         if not name:
             return None
         path = Path(name).expanduser()
@@ -782,30 +872,19 @@ class ExperimentDialog:
         return self.unix_origin + (time.perf_counter() - self.perf_origin) * self.rate
 
     def wait_ready(self):
-        if self.state != 'connecting':
-            return
         if self.capture.done.is_set() or time.perf_counter() > self.ready_deadline:
             self.finish(False, self.capture.failure or 'Timed out while waiting for valid EEG samples.')
         elif self.capture.ready.is_set():
+            self.ready_timer.stop()
             self.show_screen()
-        else:
-            self.window.after(50, self.wait_ready)
 
     def show_screen(self):
         self.state = 'running'
-        self.screen = tk.Toplevel(self.window)
-        self.screen.configure(background='#10151d')
-        self.screen.attributes('-fullscreen', True)
-        self.screen.protocol('WM_DELETE_WINDOW', self.abort)
-        self.screen.bind('<Escape>', lambda event: self.abort())
-        self.screen.bind('<KeyPress>', self.on_key, add='+')
-        self.screen.grab_set()
-        self.screen.focus_force()
-        self.display = tk.Label(self.screen, bg='#10151d', fg='#f7f7f7', justify='center',
-                                wraplength=int(self.screen.winfo_screenwidth() * 0.84))
-        self.display.place(relx=0.5, rely=0.48, anchor='center')
-        self.hint = tk.Label(self.screen, bg='#10151d', fg='#c2d0e0', font=('TkDefaultFont', 24))
-        self.hint.place(relx=0.5, rely=0.75, anchor='center')
+        self.screen = StimulusScreen(self)
+        self.screen.showFullScreen()
+        self.screen.activateWindow()
+        self.screen.raise_()
+        self.screen.setFocus()
         self.clock_origin = self.now()
         self.advance()
 
@@ -831,7 +910,6 @@ class ExperimentDialog:
         self.journal.flush()
 
     def advance(self):
-        self.timer = None
         if self.state != 'running':
             return
         if self.capture.done.is_set():
@@ -841,7 +919,7 @@ class ExperimentDialog:
         if self.player is not None and self.player.position() < self.offset - self.clip_offset:
             remaining = self.offset - self.clip_offset - self.player.position()
             if not self.player.finished():
-                self.timer = self.window.after(8, self.advance)
+                self.stage_timer.start(8)
                 return
             if remaining > 0.05:
                 self.finish(False, 'The video ended before the next timeline boundary.')
@@ -871,30 +949,28 @@ class ExperimentDialog:
                         self.finish(False, f'Could not open video: {exc}')
                         return
                     self.render('Loading video…', 42)
-                    self.poll_video(stage)
+                    self.pending_video_stage = stage
+                    self.poll_video()
+                    if self.player is not None and not self.player.eof:
+                        self.video_timer.start()
                     return
                 self.record('video_start', stage, when=when, planned=self.offset, pulse=True)
         self.activate_stage(stage)
 
-    def poll_video(self, initial=None):
-        self.video_after = None
+    def poll_video(self):
         if self.state != 'running' or self.player is None:
             return
         try:
             frame = self.player.read()
+            initial = self.pending_video_stage
             if frame is not None:
-                frame.thumbnail((self.screen.winfo_screenwidth(), self.screen.winfo_screenheight()), Image.Resampling.BILINEAR)
-                self.video_image = ImageTk.PhotoImage(frame, master=self.screen)
-                self.display.configure(image=self.video_image, text='')
-                self.display.place_configure(rely=0.5)
-                self.hint.configure(text='')
+                self.screen.show_frame(frame)
                 if initial is not None:
-                    self.screen.update_idletasks()
                     self.clip_started = self.now()
                     self.record('video_start', initial, when=self.clip_started, planned=self.offset, pulse=True)
+                    self.pending_video_stage = None
                     self.activate_stage(initial)
-                    initial = None
-            if initial is not None and (self.player.eof or time.perf_counter() - self.player.last_frame_at > 10):
+            elif initial is not None and (self.player.eof or time.perf_counter() - self.player.last_frame_at > 10):
                 raise RuntimeError('The video did not produce a frame.')
             if self.capture.done.is_set():
                 self.finish(False, self.capture.failure or 'The EEG stream stopped.')
@@ -902,13 +978,11 @@ class ExperimentDialog:
         except Exception as exc:
             self.finish(False, f'Video playback stopped: {exc}')
             return
-        if not self.player.eof:
-            self.video_after = self.window.after(10, lambda: self.poll_video(initial))
+        if self.player.eof:
+            self.video_timer.stop()
 
     def close_player(self):
-        if self.video_after is not None:
-            self.window.after_cancel(self.video_after)
-            self.video_after = None
+        self.video_timer.stop()
         if self.player is not None:
             self.player.close()
             self.player = None
@@ -939,7 +1013,7 @@ class ExperimentDialog:
         when = self.now()
         if stage is None:
             self.record('experiment_end', when=when, planned=self.offset, pulse=True)
-            self.timer = self.window.after(550, lambda: self.finish(True))
+            self.completion_timer.start()
             return
         if stage.starts_condition:
             self.record('condition_start', stage, when=when, planned=self.offset, pulse=True)
@@ -954,13 +1028,10 @@ class ExperimentDialog:
         else:
             deadline = when + stage.duration if self.has_video else self.clock_origin + self.offset
             pending = max(0, math.ceil((deadline - self.now()) / self.rate * 1000))
-        self.timer = self.window.after(pending, self.advance)
+        self.stage_timer.start(pending)
 
     def render(self, title, size, hint=''):
-        self.display.configure(text=title, image='', font=('TkDefaultFont', size))
-        self.display.place_configure(rely=0.48)
-        self.hint.configure(text=hint)
-        self.screen.update_idletasks()
+        self.screen.render(title, size, hint)
 
     @staticmethod
     def task_hint(stage):
@@ -969,20 +1040,20 @@ class ExperimentDialog:
         prefix = 'Practice  ·  ' if stage.block == 0 else ''
         return prefix + ('Watch the first three numbers' if stage.trial <= 3 else 'Same: O     Different: X')
 
-    def on_key(self, event):
+    def on_key(self, key):
         stage = self.current
-        key = event.keysym.lower()
         if self.state != 'running' or stage is None or key not in ('o', 'x'):
-            return
+            return False
         if stage.kind in ('video', 'custom') and stage.condition == self.labels[1] and not stage.trial:
             self.record('response', stage, pulse=True, key=key.upper())
-            return
+            return True
         if stage.target is None or self.answered:
-            return
+            return False
         when = self.now()
         self.answered = True
         self.record('response', stage, when=when, pulse=True, key=key.upper(),
                     correct=int((key == 'o') == stage.target), rt_ms=round((when - self.digit_onset) * 1000, 3))
+        return True
 
     def abort(self):
         if self.state in ('connecting', 'running'):
@@ -993,15 +1064,16 @@ class ExperimentDialog:
         if self.state not in ('connecting', 'running'):
             return
         self.state = 'saving'
-        if self.timer is not None:
-            self.window.after_cancel(self.timer)
-            self.timer = None
+        self.ready_timer.stop()
+        self.stage_timer.stop()
+        self.completion_timer.stop()
         self.close_player()
         if self.screen is not None:
-            self.screen.destroy()
+            self.screen.hide()
+            self.screen.deleteLater()
             self.screen = None
-        self.window.grab_set()
-        self.status.set('Saving recording and EEG windows…')
+        self.activateWindow()
+        self.status.setText('Saving recording and EEG windows…')
         self.journal.close()
         self.capture.stop.set()
         self.saved = SimpleQueue()
@@ -1024,31 +1096,31 @@ class ExperimentDialog:
                 self.saved.put((False, str(exc), None))
 
         threading.Thread(target=finalize, daemon=True).start()
-        self.window.after(100, self.check_save)
+        self.save_timer.start()
 
     def check_save(self):
         try:
             complete, reason, windows = self.saved.get_nowait()
         except Empty:
-            self.window.after(100, self.check_save)
             return
+        self.save_timer.stop()
         self.state = 'idle'
-        self.start_button.configure(state='normal')
+        self.start_button.setEnabled(True)
         if complete:
-            self.status.set(f'Saved {windows} EEG windows\n{self.folder}')
+            self.status.setText(f'Saved {windows} EEG windows\n{self.folder}')
             self.result = (self.folder, self.window_samples / FS)
-            self.analysis_button.configure(state='normal')
+            self.analysis_button.setEnabled(True)
         else:
             summary = f'Partial recording · {windows} EEG windows' if windows is not None else 'Window export failed'
-            self.status.set(f'{summary}\n{reason}\n{self.folder}')
+            self.status.setText(f'{summary}\n{reason}\n{self.folder}')
 
     def analyze(self):
-        folder, seconds = self.result
-        self.window.destroy()
-        self.open_recording(folder, seconds)
+        if self.result is not None:
+            self.accept()
+            self.open_recording(*self.result)
 
-    def close(self):
+    def reject(self):
         if self.state == 'idle':
-            self.window.destroy()
+            super().reject()
         else:
             self.abort()

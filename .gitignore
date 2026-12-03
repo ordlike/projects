@@ -7,7 +7,19 @@ __pycache__/
 .vscode/
 .env
 .env.*
+
+# Experiment recordings and local datasets
+EEG-sessions/
+EEG_[0-9]*/
+session.json
 *.csv
+*.mat
+*.zip
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.webm
 *.sqlite
 *.sqlite3
 *.sqlite3-*
@@ -16,5 +28,11 @@ __pycache__/
 *.bdf
 *.edf
 *.xdf
+
+# Windows build artifacts
+*.exe
+*.dll
+/build/
+/dist/
 /eeg_lab/build/
 /eeg_lab/dist/

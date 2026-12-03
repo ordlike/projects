@@ -40,7 +40,7 @@ CSV는 녹음 블록마다 하나씩 생성됩니다. 한 스트림으로 받은
 ## 실험과 디코딩
 
 - **Live EEG**에서 17채널, 250 Hz **Unicorn LSL** 스트림을 연결하세요. **Run experiment → Current Unicorn LSL connection**을 선택하면 실험 기록이 같은 연결의 원본 샘플을 사용합니다. **Direct Unicorn**으로 실험에서 장비를 직접 연결할 수도 있습니다.
-- 헤드셋 없이 진행해 보려면 **Synthetic rehearsal**을 선택하세요. 기본 3-back 외에 단일 영상, 블록별 영상, 사용자 지정 과제를 실행할 수 있습니다.
+- 헤드셋 없이 진행해 보려면 **Synthetic rehearsal**을 선택하세요. **Rehearsal speed**의 기본값은 실제 실험과 같은 **1×**이며, 영상 파일 없이 빠르게 점검할 때는 **2×**, **5×**, **10×**를 선택할 수 있습니다. 영상 파일은 1×로 재생됩니다.
 - **Custom task → Save timeline template**로 만든 CSV에서 `condition`, `cue`, `start_s`, `end_s`를 편집하세요. 서로 다른 조건 두 개, 학습 블록 두 개 이상, 평가 블록 한 개를 지정할 수 있습니다. `split`으로 `train`과 `test`를 지정하고, 필요하면 `trim_start_s`, `trim_end_s`를 조정하세요.
 - 실험이 끝난 뒤 **Analyze session**을 누르면 `eeg.csv`와 `segments.csv`가 **Decoding** 탭에 바로 열립니다. `events.csv`에는 자극과 응답 기록이, `windows.csv`에는 분할 결과와 품질 정보가 저장됩니다.
 

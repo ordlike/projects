@@ -684,6 +684,14 @@ class ExperimentDialog(QtWidgets.QDialog):
         folder.clicked.connect(self.choose_folder)
         form.addWidget(folder, 6, 2)
 
+        self.speed_label = QtWidgets.QLabel('Rehearsal speed')
+        self.rehearsal_speed = QtWidgets.QComboBox()
+        for speed in (1, 2, 5, 10):
+            self.rehearsal_speed.addItem('1× (real time)' if speed == 1 else f'{speed}×', speed)
+        self.rehearsal_speed.setToolTip('Applies to synthetic rehearsals. Video files always play at 1×.')
+        form.addWidget(self.speed_label, 7, 0)
+        form.addWidget(self.rehearsal_speed, 7, 1)
+
         self.video_form = QtWidgets.QGroupBox('Video files & timing')
         self.video_grid = QtWidgets.QGridLayout(self.video_form)
         self.video_grid.setColumnStretch(1, 1)
@@ -735,12 +743,14 @@ class ExperimentDialog(QtWidgets.QDialog):
     def update_source(self):
         mode = self.mode.currentData()
         self.fields['serial'].setEnabled(mode == 'unicorn')
+        self.speed_label.setVisible(mode == 'synthetic')
+        self.rehearsal_speed.setVisible(mode == 'synthetic')
         if self.state != 'idle' or self.result is not None:
             return
         hints = {
             'lsl': 'Connect the 17-channel, 250 Hz Unicorn LSL stream on the Live EEG tab before starting.',
             'unicorn': 'Pair the headset before starting. Press Esc during the experiment to stop and save.',
-            'synthetic': 'No headset is required. Rehearsals without video run at 10× speed.',
+            'synthetic': 'No headset is required. Video files always play at 1×.',
         }
         self.status.setText(hints[mode])
 
@@ -828,7 +838,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.labels = labels
         self.clips = clips
         self.has_video = any(clips.values())
-        self.rate = 10 if self.mode_name == 'synthetic' and not self.has_video else 1
+        self.rate = self.rehearsal_speed.currentData() if mode == 'synthetic' and not self.has_video else 1
         self.perf_origin = time.perf_counter()
         self.unix_origin = time.time()
         self.clock_origin = None

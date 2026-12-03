@@ -16,3 +16,5 @@ __pycache__/
 *.bdf
 *.edf
 *.xdf
+/eeg_lab/build/
+/eeg_lab/dist/

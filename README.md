@@ -2,9 +2,24 @@
 
 Unicorn Hybrid Black의 EEG 파형과 스펙트럼을 확인하고, 과제를 실행하면서 기록한 세션을 디코딩합니다. 한 창에서 **Live EEG**, **Run experiment**, **Decoding**을 사용할 수 있습니다.
 
-## 실행
+## Windows 실행 파일 빌드
 
-Windows x64와 Python 3.12를 사용합니다.
+Windows x64에서 **64비트 Python 3.12**를 설치하고, 이 README가 있는 저장소 루트에서 PowerShell을 엽니다.
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe .\eeg_lab\build_windows.py --install-dependencies
+```
+
+빌드가 끝나면 `eeg_lab/dist/EEGDecoder-win-x64.exe`가 생성됩니다. PowerShell에서 다음 명령으로 실행하거나 탐색기에서 파일을 더블 클릭합니다.
+
+```powershell
+.\eeg_lab\dist\EEGDecoder-win-x64.exe
+```
+
+같은 가상환경에서 다시 빌드할 때는 `--install-dependencies`를 생략할 수 있습니다. 실행 확인은 **Decoding → Load demo → Run final evaluation** 순서로 진행합니다. **LDA weights** 탭에서 채널별 Theta·Alpha 계수, bias, 혼동행렬을 확인할 수 있습니다. [빌드 스크립트](eeg_lab/build_windows.py)
+
+## 소스에서 실행
 
 ```powershell
 py -3.12 -m venv .venv
@@ -24,17 +39,10 @@ CSV는 녹음 블록마다 하나씩 생성됩니다. 한 스트림으로 받은
 
 ## 실험과 디코딩
 
-Windows 실행 파일을 만들려면 저장소 루트에서 다음 명령을 실행하세요. 결과는 `eeg_lab/dist/EEGDecoder-win-x64.exe`에 저장됩니다.
-
-```powershell
-py -3.12 -m venv .\eeg_lab\.venv
-.\eeg_lab\.venv\Scripts\python.exe .\eeg_lab\build_windows.py --install-dependencies
-```
-
 - **Live EEG**에서 17채널, 250 Hz **Unicorn LSL** 스트림을 연결하세요. **Run experiment → Current Unicorn LSL connection**을 선택하면 실험 기록이 같은 연결의 원본 샘플을 사용합니다. **Direct Unicorn**으로 실험에서 장비를 직접 연결할 수도 있습니다.
 - 헤드셋 없이 진행해 보려면 **Synthetic rehearsal**을 선택하세요. 기본 3-back 외에 단일 영상, 블록별 영상, 사용자 지정 과제를 실행할 수 있습니다.
 - **Custom task → Save timeline template**로 만든 CSV에서 `condition`, `cue`, `start_s`, `end_s`를 편집하세요. 서로 다른 조건 두 개, 학습 블록 두 개 이상, 평가 블록 한 개를 지정할 수 있습니다. `split`으로 `train`과 `test`를 지정하고, 필요하면 `trim_start_s`, `trim_end_s`를 조정하세요.
-- 실험을 마치면 **Analyze session**을 누르면 `eeg.csv`와 `segments.csv`가 **Decoding** 탭에 바로 열립니다. `events.csv`에는 자극과 응답 기록이, `windows.csv`에는 분할 결과와 품질 정보가 저장됩니다.
+- 실험이 끝난 뒤 **Analyze session**을 누르면 `eeg.csv`와 `segments.csv`가 **Decoding** 탭에 바로 열립니다. `events.csv`에는 자극과 응답 기록이, `windows.csv`에는 분할 결과와 품질 정보가 저장됩니다.
 
 ## 파일 구성
 

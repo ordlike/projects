@@ -4,6 +4,7 @@ import csv
 import math
 import sys
 import threading
+from dataclasses import dataclass
 from queue import Empty, Full, Queue
 
 import cv2
@@ -23,7 +24,7 @@ GRID = (73, 59, 43)
 INK = (244, 237, 229)
 MUTED = (191, 175, 157)
 TRACE = (199, 223, 99)
-ALERT = (141, 151, 255)
+ALERT = (96, 163, 255)
 
 
 class VideoEncoder:
@@ -197,7 +198,7 @@ class SessionVideo:
         finally:
             done.set()
 
-    def export(self, parts, events, origin, end, channels):
+    def export(self, parts, events, origin, end, channels, *, eeg_start_sample=None, sample_rate=250):
         camera_done = self.camera_done.wait(8)
         task_done = self.task_done.wait(8)
         warnings = [message for message in (self.camera_error, self.task_error) if message]
@@ -218,9 +219,11 @@ class SessionVideo:
         }
         if origin is not None and end > origin and (participant_ok or task_ok):
             try:
-                render_review(self.folder, self.participant if participant_ok else None, self.task if task_ok else None,
-                              parts, events, origin, end, channels, self.set_progress,
-                              camera_enabled=self.camera_index is not None)
+                result['eeg_timing'] = render_review(
+                    self.folder, self.participant if participant_ok else None, self.task if task_ok else None,
+                    parts, events, origin, end, channels, self.set_progress,
+                    camera_enabled=self.camera_index is not None, eeg_start_sample=eeg_start_sample, sample_rate=sample_rate,
+                )
                 result['review'] = 'review.mp4'
             except Exception as exc:
                 warnings.append(f'Could not create review.mp4. {exc}')
@@ -271,31 +274,93 @@ class TimedReader:
             self.reader.release()
 
 
-def draw_eeg(frame, data, times, at, channels):
-    x_left, x_right, y_top, y_bottom = 86, 1257, 422, 696
+@dataclass(frozen=True)
+class ReviewEEG:
+    samples: np.ndarray
+    times: np.ndarray
+    marked: np.ndarray
+    centers: np.ndarray
+    scales: np.ndarray
+    timing: str
+
+    @classmethod
+    def from_capture(cls, parts, channels, origin, duration, start_sample, sample_rate):
+        count = len(channels)
+        data = np.concatenate(parts) if parts else np.empty((0, 12))
+        relative = data[:, 9] - origin
+        in_review = np.isfinite(relative) & (relative >= -4) & (relative <= duration)
+        observed = relative[in_review]
+        has_clock = len(observed) >= 2 and np.ptp(observed) > 0
+        if has_clock:
+            data = data[in_review]
+            times = np.maximum.accumulate(observed)
+            timing = 'host_timestamps'
+        elif len(data) and start_sample is not None:
+            times = (np.arange(len(data)) - min(start_sample, len(data) - 1)) / sample_rate
+            timing = 'estimated_sample_clock'
+        else:
+            data = data[:0]
+            times = np.empty(0)
+            timing = 'unavailable'
+
+        samples = data[:, :count]
+        marked = data[:, 8] != 0
+        centers, scales = np.zeros(count), np.ones(count)
+        for channel, values in enumerate(samples.T):
+            finite = np.isfinite(values)
+            reference = values[finite & ~marked]
+            if len(reference) < min(250, finite.sum()):
+                reference = values[finite]
+            if not len(reference):
+                continue
+            centers[channel] = np.median(reference)
+            magnitude = np.abs(reference - centers[channel])
+            span = np.percentile(magnitude, 98) * 1.15
+            scales[channel] = span or magnitude.max() or 1.0
+        return cls(samples, times, marked, centers, scales, timing)
+
+
+def draw_eeg(frame, eeg, at, channels):
+    x_left, x_right, y_top, y_bottom = 132, 1257, 422, 696
     frame[y_top:y_bottom + 1, 20:x_right + 1] = PANEL
     begin = at - 4
-    start, stop = np.searchsorted(times, (begin, at), side='right')
-    samples = data[start:stop]
-    x = np.rint(x_left + (times[start:stop] - begin) * (x_right - x_left) / 4).astype(np.int32)
+    start, stop = np.searchsorted(eeg.times, (begin, at), side='right')
+    samples = eeg.samples[start:stop]
+    marked = eeg.marked[start:stop]
+    timestamps = eeg.times[start:stop]
+    x = np.rint(x_left + (timestamps - begin) * (x_right - x_left) / 4).astype(np.int32)
+    gaps = np.flatnonzero(np.diff(timestamps) > .1) + 1
     for second in range(5):
         tick_x = x_left + (x_right - x_left) * second // 4
         cv2.line(frame, (tick_x, y_top), (tick_x, y_bottom), GRID)
     channel_height = (y_bottom - y_top) / len(channels)
     for channel, name in enumerate(channels):
         mid = round(y_top + (channel + .5) * channel_height)
-        cv2.putText(frame, name, (28, mid+5), cv2.FONT_HERSHEY_SIMPLEX, .42, INK, 1, cv2.LINE_AA)
+        cv2.putText(frame, name, (28, mid), cv2.FONT_HERSHEY_SIMPLEX, .42, INK, 1, cv2.LINE_AA)
+        cv2.putText(frame, f'+/-{eeg.scales[channel]:.2g} uV', (28, mid + 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, .32, MUTED, 1, cv2.LINE_AA)
         cv2.line(frame, (x_left, mid), (x_right, mid), GRID)
         values = samples[:, channel]
-        valid = np.isfinite(values) & (samples[:, 8] == 0)
-        edges = np.flatnonzero(np.diff(valid, prepend=False, append=False))
-        for left, right in zip(edges[::2], edges[1::2]):
-            y = np.rint(mid - np.clip(values[left:right], -100, 100) * channel_height * .0044).astype(np.int32)
-            points = np.column_stack((x[left:right], y))
-            cv2.polylines(frame, [points], False, TRACE, 1, cv2.LINE_AA)
-    bad_x = np.unique(x[samples[:, 8] != 0])
+        finite = np.isfinite(values)
+        quality = np.where(finite, 1 + marked, 0)
+        edges = np.union1d(np.flatnonzero(np.diff(quality, prepend=0, append=0)), gaps)
+        scaled = (np.where(finite, values, eeg.centers[channel]) - eeg.centers[channel]) / eeg.scales[channel]
+        y = np.rint(mid - np.clip(scaled, -1, 1) * channel_height * .43).astype(np.int32)
+        points = np.column_stack((x, y))
+        runs = tuple(zip(edges, edges[1:]))
+        for state, color in ((1, TRACE), (2, ALERT)):
+            strokes = [points[left:right] for left, right in runs if quality[left] == state and right - left > 1]
+            if strokes:
+                cv2.polylines(frame, strokes, False, color, 2, cv2.LINE_AA)
+            singles = [left for left, right in runs if quality[left] == state and right - left == 1]
+            if singles:
+                frame[y[singles], x[singles]] = color
+    bad_x = np.unique(x[marked])
     frame[y_top:y_top + 3, bad_x] = ALERT
     cv2.line(frame, (x_right, y_top), (x_right, y_bottom), INK)
+    if not np.isfinite(samples).any():
+        cv2.putText(frame, 'No EEG samples in this window', (480, 568),
+                    cv2.FONT_HERSHEY_SIMPLEX, .64, MUTED, 1, cv2.LINE_AA)
 
 
 def draw_condition(frame, text):
@@ -312,10 +377,10 @@ def draw_condition(frame, text):
         :, :3 * image.width()].reshape(area.shape)
 
 
-def render_review(folder, participant, task, parts, events, origin, end, channels, progress, *, camera_enabled=True):
+def render_review(folder, participant, task, parts, events, origin, end, channels, progress, *,
+                  camera_enabled=True, eeg_start_sample=None, sample_rate=250):
     temporary = folder / '.review.tmp.mp4'
-    data = np.concatenate(parts) if parts else np.empty((0, 12))
-    times = np.maximum.accumulate(data[:, 9]) - origin
+    eeg = ReviewEEG.from_capture(parts, channels, origin, end - origin, eeg_start_sample, sample_rate)
     changes = [e for e in events if e['event'] in ('condition_start', 'condition_end')]
     change_index = 0
     subject = stimulus = writer = None
@@ -343,16 +408,19 @@ def render_review(folder, participant, task, parts, events, origin, end, channel
             minutes, remainder = divmod(seconds, 60)
             cv2.putText(frame, f'{int(minutes):02d}:{remainder:06.3f}', (20, 25),
                         cv2.FONT_HERSHEY_SIMPLEX, .68, INK, 1, cv2.LINE_AA)
+            alignment = ' | Estimated timing' if eeg.timing == 'estimated_sample_clock' else ''
             for label, x, y in (('Task screen', 20, 52), (camera_label, 650, 52),
-                                ('Raw EEG | 4 s history | +/-100 uV per channel', 20, 404),
-                                ('-4 s', 86, 713), ('Now', 1222, 713)):
+                                (f'EEG | 4 s history | channel median as baseline{alignment}', 20, 404),
+                                ('-4 s', 132, 713), ('Now', 1222, 713)):
                 cv2.putText(frame, label, (x,y), cv2.FONT_HERSHEY_SIMPLEX, .49, MUTED, 1, cv2.LINE_AA)
-            draw_eeg(frame, data, times, seconds, channels)
+            cv2.putText(frame, 'Marked samples', (1090, 404), cv2.FONT_HERSHEY_SIMPLEX, .49, ALERT, 1, cv2.LINE_AA)
+            draw_eeg(frame, eeg, seconds, channels)
             writer.write(frame, seconds)
             progress((index + 1) * 100 // total_frames)
         writer.close()
         writer = None
         temporary.replace(folder / 'review.mp4')
+        return eeg.timing
     finally:
         if writer is not None:
             writer.close()

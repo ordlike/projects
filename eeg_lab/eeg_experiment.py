@@ -1125,6 +1125,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.perf_origin = time.perf_counter()
         self.unix_origin = time.time()
         self.clock_origin = None
+        self.review_start_sample = None
         self.events, self.marker_code, self.offset = [], 0, 0.0
         self.current = None
         self.stimulus_onset = None
@@ -1189,6 +1190,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.screen.raise_()
         self.screen.setFocus()
         self.clock_origin = self.now()
+        self.review_start_sample = self.capture.count
         self.advance()
 
     def record(self, event, stage=None, *, when=None, planned=None, pulse=False, **extra):
@@ -1428,7 +1430,8 @@ class ExperimentDialog(QtWidgets.QDialog):
                 success, error = False, str(exc)
             try:
                 video = self.session_video.export(self.capture.parts, self.events, self.clock_origin,
-                                                  ended, UNICORN_CHANNELS)
+                                                  ended, UNICORN_CHANNELS,
+                                                  eeg_start_sample=self.review_start_sample, sample_rate=FS)
             except Exception as exc:
                 video = {'review': None, 'warnings': [f'Video export failed. {exc}']}
             self.info.update(complete=success, reason=error, video=video)

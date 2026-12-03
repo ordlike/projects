@@ -7,7 +7,7 @@ import random
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Full, Queue, SimpleQueue
@@ -19,13 +19,16 @@ from PySide6 import QtCore, QtGui, QtWidgets
 FS = 250
 UNICORN_CHANNELS = ('Fz', 'C3', 'Cz', 'C4', 'Pz', 'PO7', 'Oz', 'PO8')
 CONDITIONS = ('Rest', '3-back')
-INTERACTIVE, SINGLE_VIDEO, BLOCK_VIDEOS, CUSTOM = TASK_MODES = (
-    'Interactive 3-back', 'Single timeline video', 'Videos by block', 'Custom task',
+INTERACTIVE, TWO_BACK, MULTIPLICATION, SINGLE_VIDEO, BLOCK_VIDEOS, CUSTOM = TASK_MODES = (
+    'Interactive 3-back', 'Interactive 2-back', '3-digit multiplication',
+    'Single timeline video', 'Videos by block', 'Custom task',
 )
+N_BACK_DEPTH = {INTERACTIVE: 3, TWO_BACK: 2}
+BUILTIN_LABELS = {INTERACTIVE: '3-back', TWO_BACK: '2-back', MULTIPLICATION: 'Multiplication'}
 TIMELINE_FIELDS = ('block', 'condition', 'start_s', 'end_s', 'split', 'trim_start_s', 'trim_end_s')
 EVENT_FIELDS = ('event', 'block', 'condition', 'trial', 'number', 'target', 'key', 'correct',
                 'rt_ms', 'planned_s', 'video_file', 'video_time_s', 'host_unix_s',
-                'sample', 'marker_sample', 'marker')
+                'sample', 'marker_sample', 'marker', 'problem', 'answer', 'expected_answer')
 SAMPLE_FIELDS = (*UNICORN_CHANNELS, 'bad', 'sample', 'time_s', 'host_unix_s', 'counter', 'marker')
 
 
@@ -47,6 +50,7 @@ class Stage:
     clip: int | None = None
     cue: str = ''
     trims: tuple[float, float] | None = None
+    operands: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -105,45 +109,136 @@ def read_timeline(path):
     return intervals, test_block
 
 
-def task_stages(rng, block, duration):
-    count = int(duration // 2)
-    targets = set(rng.sample(range(3, count), round(0.3 * (count - 3))))
+@dataclass(frozen=True)
+class ProtocolTiming:
+    instructions: float = 8
+    practice: float = 24
+    prepare: float = 5
+    block_break: float = 15
+    train_blocks: int = 4
+    train_rest: float = 60
+    train_task: float = 60
+    test_pairs: int = 4
+    test_rest: float = 30
+    test_task: float = 30
+    train_head: float = 8
+    train_tail: float = 4
+    test_head: float = 8
+    test_tail: float = 6
+    digit: float = .5
+    fixation: float = 1.5
+    problem: float = 30
+    problem_gap: float = 0
+
+    def trims(self, final):
+        return (self.test_head, self.test_tail) if final else (self.train_head, self.train_tail)
+
+
+@dataclass(frozen=True)
+class ExperimentPlan:
+    stages: list[Stage]
+    labels: tuple[str, str]
+    test_block: int
+    clips: dict[int, Path | None]
+    timing: ProtocolTiming
+    intro: float = 0
+
+
+def task_stages(rng, block, duration, *, task=INTERACTIVE, timing=ProtocolTiming(), trims=None):
+    label = BUILTIN_LABELS[task]
+    duration_ms = round(duration * 1000)
+    if task == MULTIPLICATION:
+        step = round(timing.problem * 1000)
+        gap = round(timing.problem_gap * 1000)
+        for trial, onset in enumerate(range(0, duration_ms, step + gap), 1):
+            shown = min(step, duration_ms - onset)
+            pause = min(gap, duration_ms - onset - shown)
+            last = onset + shown + pause == duration_ms
+            operands = tuple(rng.randint(100, 999) for _ in range(2))
+            yield Stage('problem', shown / 1000, block, label, trial, operands=operands,
+                        starts_condition=bool(block and trial == 1), ends_condition=bool(block and last and not pause),
+                        trims=trims)
+            if pause:
+                yield Stage('task_pause', pause / 1000, block, label, ends_condition=bool(block and last))
+        return
+
+    depth = N_BACK_DEPTH[task]
+    digit_ms, fixation_ms = round(timing.digit * 1000), round(timing.fixation * 1000)
+    count, remainder = divmod(duration_ms, digit_ms + fixation_ms)
+    if count <= depth:
+        raise ValueError(f'{label} needs at least {depth + 1} complete trials in each task or practice period.')
+    targets = set(rng.sample(range(depth, count), round(.3 * (count - depth))))
     digits = []
     for i in range(count):
-        previous = digits[i - 3] if i >= 3 else None
+        previous = digits[i - depth] if i >= depth else None
         digit = previous if i in targets else rng.choice([n for n in range(1, 10) if n != previous])
         digits.append(digit)
-        target = i in targets if i >= 3 else None
-        yield Stage('digit', 0.5, block, '3-back', i + 1, digit, target,
-                    starts_condition=bool(block and i == 0))
-        yield Stage('fixation', 1.5, block, '3-back', i + 1, digit, target,
-                    ends_condition=bool(block and i == count - 1))
+        target = i in targets if i >= depth else None
+        last = bool(block and i == count - 1 and not remainder)
+        yield Stage('digit', digit_ms / 1000, block, label, i + 1, digit, target,
+                    starts_condition=bool(block and i == 0), ends_condition=last and not fixation_ms, trims=trims)
+        if fixation_ms:
+            yield Stage('fixation', fixation_ms / 1000, block, label, i + 1, digit, target, ends_condition=last)
+    if remainder:
+        yield Stage('task_pause', remainder / 1000, block, label, ends_condition=bool(block))
 
 
-def make_protocol(seed, video_seconds):
+def make_protocol(seed, video_seconds, *, task=INTERACTIVE, timing=ProtocolTiming()):
     rng = random.Random(seed)
-    stages = [Stage('instructions', 8)]
+    label = BUILTIN_LABELS[task]
+    stages = []
+    if timing.instructions:
+        stages.append(Stage('instructions', timing.instructions))
     if video_seconds:
         stages.append(Stage('video_placeholder', video_seconds))
-    stages.extend(task_stages(rng, 0, 24))
-    stages.append(Stage('prepare', 5))
+    if timing.practice:
+        stages.extend(task_stages(rng, 0, timing.practice, task=task, timing=timing))
+    if timing.prepare:
+        stages.append(Stage('prepare', timing.prepare))
 
-    evaluation = ['Rest'] * 4 + ['3-back'] * 4
+    evaluation = ['Rest'] * timing.test_pairs + [label] * timing.test_pairs
     rng.shuffle(evaluation)
-    for block in range(1, 6):
-        if block > 1:
-            stages.append(Stage('transition', 15, block))
-        if block == 5:
-            order, seconds = evaluation, 30
-        else:
-            order = CONDITIONS if block % 2 else CONDITIONS[::-1]
-            seconds = 60
+    test_block = timing.train_blocks + 1
+    for block in range(1, test_block + 1):
+        if block > 1 and timing.block_break:
+            stages.append(Stage('transition', timing.block_break, block))
+        final = block == test_block
+        order = evaluation if final else ('Rest', label) if block % 2 else (label, 'Rest')
+        trims = timing.trims(final)
         for condition in order:
             if condition == 'Rest':
-                stages.append(Stage('rest', seconds, block, condition, starts_condition=True, ends_condition=True))
+                seconds = timing.test_rest if final else timing.train_rest
+                stages.append(Stage('rest', seconds, block, condition, starts_condition=True, ends_condition=True,
+                                    trims=trims))
             else:
-                stages.extend(task_stages(rng, block, seconds))
+                seconds = timing.test_task if final else timing.train_task
+                stages.extend(task_stages(rng, block, seconds, task=task, timing=timing, trims=trims))
     return stages
+
+
+def preview_rows(stages, test_block):
+    time_s = 0.0
+    rows = []
+    inside_condition = False
+    names = {'instructions': 'Instructions', 'video_placeholder': 'Intro placeholder',
+             'prepare': 'Get ready', 'transition': 'Break', 'video': 'Video interlude'}
+    for stage in stages:
+        end = time_s + stage.duration
+        phase = f'Block {stage.block} · ' + ('Final evaluation' if stage.block == test_block else 'Training')
+        if stage.starts_condition:
+            rows.append((time_s, end, phase, stage.condition))
+            inside_condition = True
+        elif inside_condition or (not stage.block and stage.condition and rows and rows[-1][2] == 'Practice'):
+            first, _, phase, name = rows[-1]
+            rows[-1] = (first, end, phase, name)
+        elif not stage.block and stage.condition:
+            rows.append((time_s, end, 'Practice', stage.condition))
+        else:
+            rows.append((time_s, end, 'Setup' if not stage.block else phase, names[stage.kind]))
+        if stage.ends_condition:
+            inside_condition = False
+        time_s = end
+    return rows
 
 
 def default_video_intervals(mode):
@@ -171,7 +266,7 @@ def csv_records(path, fields):
             yield [row[key] for key in fields]
 
 
-def timeline_protocol(mode, timeline_path=None, stimulus_path=None):
+def timeline_protocol(mode, timeline_path=None, stimulus_path=None, *, block_break=15):
     separate = mode == BLOCK_VIDEOS
     intervals, test_block = (list(default_video_intervals(mode)), 5) if timeline_path is None else read_timeline(timeline_path)
     labels = condition_names(interval.condition for interval in intervals)
@@ -194,7 +289,8 @@ def timeline_protocol(mode, timeline_path=None, stimulus_path=None):
         if block < last_block:
             raise ValueError('Place blocks in order on the timeline.')
         if separate and block != last_block:
-            stages.append(Stage('transition', 15, block))
+            if block_break:
+                stages.append(Stage('transition', block_break, block))
             last_end = 0.0
         if start < last_end:
             raise ValueError('Condition intervals cannot overlap on the same timeline.')
@@ -621,7 +717,10 @@ class StimulusScreen(QtWidgets.QDialog):
         self.video.repaint()
 
     def keyPressEvent(self, event):
-        if not event.isAutoRepeat() and self.experiment.on_key(event.text().lower()):
+        controls = {QtCore.Qt.Key.Key_Return: 'enter', QtCore.Qt.Key.Key_Enter: 'enter',
+                    QtCore.Qt.Key.Key_Backspace: 'backspace'}
+        key = controls.get(event.key(), event.text().lower())
+        if not event.isAutoRepeat() and self.experiment.on_key(key):
             event.accept()
         else:
             super().keyPressEvent(event)
@@ -637,7 +736,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.live_source = live_source
         self.setWindowTitle('Run experiment')
         self.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
-        self.resize(720, 360)
+        self.resize(830, 820)
         self.screen = None
         self.capture = None
         self.session_video = None
@@ -659,9 +758,18 @@ class ExperimentDialog(QtWidgets.QDialog):
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
+        self.preview_timer = QtCore.QTimer(self, singleShot=True, interval=120)
+        self.preview_timer.timeout.connect(self.refresh_preview)
+        settings_scroll = QtWidgets.QScrollArea(widgetResizable=True)
+        settings_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.settings = QtWidgets.QWidget()
+        settings_scroll.setWidget(self.settings)
+        layout.addWidget(settings_scroll, 1)
+        setup = QtWidgets.QVBoxLayout(self.settings)
+        setup.setContentsMargins(0, 0, 8, 0)
         form = QtWidgets.QGridLayout()
         form.setColumnStretch(1, 1)
-        layout.addLayout(form)
+        setup.addLayout(form)
         self.task_mode = QtWidgets.QComboBox()
         self.task_mode.addItems(TASK_MODES)
         form.addWidget(QtWidgets.QLabel('Task source'), 0, 0)
@@ -702,10 +810,18 @@ class ExperimentDialog(QtWidgets.QDialog):
         form.addWidget(self.record_camera, 8, 0, 1, 2)
         form.addWidget(self.camera_index, 8, 2)
 
+        self.seed_label = QtWidgets.QLabel('Random seed (optional)')
+        self.seed = QtWidgets.QLineEdit(placeholderText='Blank uses a new seed each run')
+        self.seed.setMaxLength(10)
+        form.addWidget(self.seed_label, 9, 0)
+        form.addWidget(self.seed, 9, 1)
+        self.timing_box = self.timing_editor()
+        setup.addWidget(self.timing_box)
+
         self.video_form = QtWidgets.QGroupBox('Video files & timing')
         self.video_grid = QtWidgets.QGridLayout(self.video_form)
         self.video_grid.setColumnStretch(1, 1)
-        layout.addWidget(self.video_form)
+        setup.addWidget(self.video_form)
         self.clips_inputs = {}
         for clip in range(6):
             label = 'Full session video' if clip == 0 else f'Block {clip} video'
@@ -717,6 +833,21 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.video_grid.addWidget(template, 8, 0, 1, 2, QtCore.Qt.AlignmentFlag.AlignLeft)
         self.video_help = QtWidgets.QLabel(wordWrap=True)
         self.video_grid.addWidget(self.video_help, 9, 0, 1, 3)
+
+        setup.addStretch()
+        preview = QtWidgets.QGroupBox('Timeline preview')
+        preview_layout = QtWidgets.QVBoxLayout(preview)
+        self.preview_note = QtWidgets.QLabel(wordWrap=True)
+        preview_layout.addWidget(self.preview_note)
+        self.preview = QtWidgets.QTableWidget(0, 4)
+        self.preview.setHorizontalHeaderLabels(('Start (s)', 'End (s)', 'Phase', 'Participant screen'))
+        self.preview.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.preview.verticalHeader().hide()
+        self.preview.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.preview.setMinimumHeight(173)
+        self.preview.setMaximumHeight(205)
+        preview_layout.addWidget(self.preview)
+        layout.addWidget(preview)
 
         self.status = QtWidgets.QLabel(wordWrap=True)
         self.status.setObjectName('muted')
@@ -734,11 +865,109 @@ class ExperimentDialog(QtWidgets.QDialog):
         actions.addWidget(self.output_button)
         actions.addStretch()
         layout.addLayout(actions)
-        layout.addStretch()
         self.task_mode.currentTextChanged.connect(self.update_video_form)
         self.mode.currentIndexChanged.connect(self.update_source)
+        for field in (self.seed, self.fields['video'], self.fields['chunk'], self.timeline, self.stimulus,
+                      *(entry for entry, _ in self.clips_inputs.values())):
+            field.textChanged.connect(lambda _: self.preview_timer.start())
         self.update_video_form()
         self.update_source()
+        self.preview_timer.stop()
+        self.refresh_preview()
+
+    def timing_editor(self):
+        box = QtWidgets.QGroupBox('Protocol timing')
+        grid = QtWidgets.QGridLayout(box)
+        defaults = ProtocolTiming()
+        self.timing_fields = {}
+        specs = (
+            ('instructions', 'Instructions (s)', 0, 600), ('practice', 'Practice (s)', 0, 600),
+            ('prepare', 'Get ready (s)', 0, 600), ('block_break', 'Between blocks (s)', 0, 600),
+            ('train_blocks', 'Training blocks', 2, 20), ('test_pairs', 'Evaluation pairs', 1, 20),
+            ('train_rest', 'Training Rest (s)', .1, 1800), ('train_task', 'Training task (s)', .1, 1800),
+            ('train_head', 'Training trim start (s)', 0, 600), ('train_tail', 'Training trim end (s)', 0, 600),
+            ('test_rest', 'Evaluation Rest (s)', .1, 1800), ('test_task', 'Evaluation task (s)', .1, 1800),
+            ('test_head', 'Evaluation trim start (s)', 0, 600), ('test_tail', 'Evaluation trim end (s)', 0, 600),
+            ('digit', 'Digit display (s)', .05, 60), ('fixation', 'Cross display (s)', 0, 60),
+            ('problem', 'Problem display (s)', .1, 600), ('problem_gap', 'Problem gap (s)', 0, 600),
+        )
+        for i, (name, text, minimum, maximum) in enumerate(specs):
+            row, col = divmod(i, 2)
+            label = QtWidgets.QLabel(text)
+            if name in ('train_blocks', 'test_pairs'):
+                field = QtWidgets.QSpinBox()
+            else:
+                field = QtWidgets.QDoubleSpinBox()
+                field.setDecimals(2)
+                field.setSingleStep(.1 if name in ('digit', 'fixation') else 1)
+            field.setRange(minimum, maximum)
+            field.setValue(getattr(defaults, name))
+            field.setMinimumWidth(80)
+            field.valueChanged.connect(lambda _: self.preview_timer.start())
+            self.timing_fields[name] = (label, field)
+            grid.addWidget(label, row, col*2)
+            grid.addWidget(field, row, 1 + col*2)
+        return box
+
+    def build_plan(self, seed):
+        mode = self.task_mode.currentText()
+        timing = ProtocolTiming(**{key: field.value() for key, (_, field) in self.timing_fields.items()})
+        if mode in BUILTIN_LABELS:
+            intro = float(self.fields['video'].text())
+            if not 0 <= intro <= 3600:
+                raise ValueError('Use 0–3600 s for the intro placeholder.')
+            stages = make_protocol(seed, intro, task=mode, timing=timing)
+            return ExperimentPlan(stages, ('Rest', BUILTIN_LABELS[mode]), timing.train_blocks + 1, {}, timing, intro)
+        timeline = self.optional_file(self.timeline)
+        stimuli = self.optional_file(self.stimulus) if mode != CUSTOM else None
+        stages, labels, test_block = timeline_protocol(mode, timeline, stimuli, block_break=timing.block_break)
+        relevant = {stage.clip for stage in stages if stage.clip is not None}
+        clips = {i: self.optional_file(self.clips_inputs[i][0]) for i in relevant}
+        if any(clips.values()) and timeline is None:
+            raise ValueError('Select a condition timeline CSV for video playback. Save a template to get started.')
+        return ExperimentPlan(stages, labels, test_block, clips, timing)
+
+    def read_seed(self, fallback):
+        text = self.seed.text().strip() if self.task_mode.currentText() in BUILTIN_LABELS else ''
+        if not text:
+            return fallback
+        if not text.isascii() or not text.isdecimal() or len(text) > 10 or int(text) >= 2**32:
+            raise ValueError('Enter a seed from 0 to 4294967295, or leave it blank.')
+        return int(text)
+
+    def refresh_preview(self):
+        self.preview.setRowCount(0)
+        try:
+            plan = self.build_plan(self.read_seed(0))
+            chunk = float(self.fields['chunk'].text())
+            if not 2 <= chunk <= 16:
+                raise ValueError('Use 2–16 s for EEG windows.')
+        except (OSError, ValueError, csv.Error) as exc:
+            self.preview_note.setText(str(exc))
+            return
+        rows = preview_rows(plan.stages, plan.test_block)
+        self.preview.setRowCount(len(rows))
+        for row, (start, end, phase, condition) in enumerate(rows):
+            for col, value in enumerate((f'{start:.2f}', f'{end:.2f}', phase, condition)):
+                self.preview.setItem(row, col, QtWidgets.QTableWidgetItem(value))
+        task = self.task_mode.currentText()
+        if task in N_BACK_DEPTH:
+            detail = f'Digit {plan.timing.digit:g} s → cross {plan.timing.fixation:g} s per trial.'
+        elif task == MULTIPLICATION:
+            detail = f'Problem up to {plan.timing.problem:g} s · gap {plan.timing.problem_gap:g} s.'
+        else:
+            detail = 'Condition timing follows the selected CSV or the placeholder schedule.'
+        if task in BUILTIN_LABELS:
+            detail += (f' Fixed seed {self.read_seed(0)}.' if self.seed.text().strip()
+                       else ' Example final order · a new seed is drawn at Start.')
+            timing = plan.timing
+            usable = min(min(timing.train_rest, timing.train_task) - sum(timing.trims(False)),
+                         min(timing.test_rest, timing.test_task) - sum(timing.trims(True)))
+            if usable < chunk:
+                detail += ' Some condition periods are shorter than one EEG window after trimming.'
+        total = rows[-1][1] if rows else 0
+        self.preview_note.setText(f'Total {total:g} s. {detail}')
+
 
     def file_row(self, row, label, file_filter):
         entry = QtWidgets.QLineEdit()
@@ -775,9 +1004,22 @@ class ExperimentDialog(QtWidgets.QDialog):
 
     def update_video_form(self):
         selected = self.task_mode.currentText()
-        native = selected == INTERACTIVE
+        native = selected in BUILTIN_LABELS
         self.fields['video'].setEnabled(native)
+        self.seed_label.setVisible(native)
+        self.seed.setVisible(native)
+        self.timing_box.setVisible(native or selected == BLOCK_VIDEOS)
+        for name, (label, field) in self.timing_fields.items():
+            if name in ('digit', 'fixation'):
+                show = selected in N_BACK_DEPTH
+            elif name in ('problem', 'problem_gap'):
+                show = selected == MULTIPLICATION
+            else:
+                show = native or name == 'block_break' and selected == BLOCK_VIDEOS
+            label.setVisible(show)
+            field.setVisible(show)
         self.video_form.setVisible(not native)
+        self.preview_timer.start()
         custom = selected == CUSTOM
         self.video_form.setTitle('Task schedule' if custom else 'Video files & timing')
         for widget in self.stimulus_widgets:
@@ -790,7 +1032,7 @@ class ExperimentDialog(QtWidgets.QDialog):
                     'A blank cue displays the condition name or a fixation cross for Rest.')
         else:
             timing = ('Times are relative to the start of the video.' if selected == SINGLE_VIDEO else
-                      'Times restart at zero for each clip. The app adds a 15 s break between clips.')
+                      'Times restart at zero for each clip. Between blocks controls the break between clips.')
             text = timing + ' Leave a video blank for a placeholder. A stimulus CSV uses block,onset_s,number.'
         self.video_help.setText(text)
 
@@ -821,26 +1063,15 @@ class ExperimentDialog(QtWidgets.QDialog):
         task = self.task_mode.currentText()
         mode = self.mode.currentData()
         camera_enabled = self.record_camera.isChecked()
-        seed = random.SystemRandom().randrange(2**32)
         try:
-            video = float(values['video']) if task == INTERACTIVE else 0
+            seed = self.read_seed(random.SystemRandom().randrange(2**32))
             chunk = float(values['chunk'])
-            if not 0 <= video <= 3600 or not 2 <= chunk <= 16:
-                raise ValueError('Use 0–3600 s for the intro and 2–16 s for EEG windows.')
+            if not 2 <= chunk <= 16:
+                raise ValueError('Use 2–16 s for EEG windows.')
             if not values['folder']:
                 raise ValueError('Select an output folder.')
             stream, shared_factory = self.live_source() if mode == 'lsl' else (None, None)
-            clips = {}
-            if task == INTERACTIVE:
-                stages, labels, test_block = make_protocol(seed, video), CONDITIONS, 5
-            else:
-                timeline = self.optional_file(self.timeline)
-                stimuli = self.optional_file(self.stimulus) if task != CUSTOM else None
-                stages, labels, test_block = timeline_protocol(task, timeline, stimuli)
-                relevant = set(stage.clip for stage in stages if stage.clip is not None)
-                clips = {i: self.optional_file(self.clips_inputs[i][0]) for i in relevant}
-                if any(clips.values()) and timeline is None:
-                    raise ValueError('Select a condition timeline CSV for video playback. Save a template to get started.')
+            plan = self.build_plan(seed)
             if camera_enabled:
                 from .session_video import SessionVideo
             base = Path(values['folder']).expanduser()
@@ -857,27 +1088,28 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.event_writer.writeheader()
         self.journal.flush()
         self.mode_name = mode
-        self.labels = labels
-        self.clips = clips
-        self.has_video = any(clips.values())
+        self.labels = plan.labels
+        self.clips = plan.clips
+        self.has_video = any(plan.clips.values())
+        self.task = task
         self.rate = self.rehearsal_speed.currentData() if mode == 'synthetic' and not self.has_video and not camera_enabled else 1
         self.perf_origin = time.perf_counter()
         self.unix_origin = time.time()
         self.clock_origin = None
         self.events, self.marker_code, self.offset = [], 0, 0.0
         self.current = None
-        self.digit_onset = None
+        self.stimulus_onset = None
         self.answered = False
         self.result = None
         self.window_samples = round(chunk * FS)
-        self.stages = iter(stages)
-        self.expected_segments = sum(stage.starts_condition for stage in stages)
+        self.stages = iter(plan.stages)
+        self.expected_segments = sum(stage.starts_condition for stage in plan.stages)
         self.info = {'subject': values['subject'], 'mode': self.mode_name, 'seed': seed,
-                     'serial': values['serial'], 'intro_placeholder_s': video, 'speed': self.rate,
+                     'serial': values['serial'], 'intro_placeholder_s': plan.intro, 'speed': self.rate,
                      'task_source': task, 'video_playback': self.has_video,
-                     'conditions': list(labels), 'test_block': test_block,
-                     'lsl_stream': stream,
-                     'clips': {clip: path.name if path else None for clip, path in clips.items()}}
+                     'conditions': list(plan.labels), 'test_block': plan.test_block,
+                     'protocol_timing': asdict(plan.timing), 'lsl_stream': stream,
+                     'clips': {clip: path.name if path else None for clip, path in plan.clips.items()}}
         factories = {'synthetic': lambda: SyntheticSource(self.now), 'unicorn': lambda: UnicornSource(values['serial']),
                      'lsl': shared_factory}
         factory = factories[self.mode_name]
@@ -886,6 +1118,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.state = 'connecting'
         self.status.setText('Waiting for EEG and camera…' if self.session_video else 'Waiting for EEG samples…')
         self.start_button.setEnabled(False)
+        self.settings.setEnabled(False)
         self.analysis_button.setEnabled(False)
         self.output_button.setEnabled(False)
         if self.session_video:
@@ -937,6 +1170,9 @@ class ExperimentDialog(QtWidgets.QDialog):
         if stage is not None:
             row.update(block=stage.block, condition=stage.condition, trial=stage.trial or None,
                        number=stage.number, target=None if stage.target is None else int(stage.target))
+            if stage.operands:
+                left, right = stage.operands
+                row.update(problem=f'{left} × {right}', expected_answer=left * right)
             if stage.trims is not None and event == 'condition_start':
                 row['trims'] = stage.trims
             if stage.clip is not None:
@@ -967,14 +1203,16 @@ class ExperimentDialog(QtWidgets.QDialog):
                 self.finish(False, 'The video ended before the next timeline boundary.')
                 return
         when = self.now()
+        stage = next(self.stages, None)
         if previous is not None:
-            if previous.kind in ('fixation', 'video') and previous.target is not None and not self.answered:
+            digit_ended = previous.kind == 'digit' and (stage is None or stage.kind != 'fixation')
+            n_back_ended = previous.target is not None and (digit_ended or previous.kind in ('fixation', 'video'))
+            if (n_back_ended or previous.kind == 'problem') and not self.answered:
                 self.record('no_response', previous, when=when)
             if previous.ends_condition:
                 self.record('condition_end', previous, when=when, planned=self.offset, pulse=True)
             if previous.kind == 'video_placeholder':
                 self.record('video_placeholder_end', when=when, planned=self.offset, pulse=True)
-        stage = next(self.stages, None)
         self.current = None
         clip = stage.clip if stage else None
         if self.clip_id != clip:
@@ -1037,12 +1275,20 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.current = stage
         if stage is None:
             self.render('Experiment complete', 54)
-        elif stage.kind in ('rest', 'fixation'):
+        elif stage.kind in ('rest', 'fixation', 'task_pause'):
             self.render('+', 116, self.task_hint(stage))
         elif stage.kind == 'digit':
             self.render(str(stage.number), 116, self.task_hint(stage))
+        elif stage.kind == 'problem':
+            self.answer_entry = ''
+            self.show_problem(stage)
         elif stage.kind == 'instructions':
-            self.render('3-back instructions\n\nSame as three numbers ago: O\nDifferent: X\nWatch the first three numbers.', 43)
+            if self.task == MULTIPLICATION:
+                self.render('Multiplication\n\nMultiply the two numbers.\nType your answer and press Enter.', 43)
+            else:
+                depth = N_BACK_DEPTH[self.task]
+                self.render(f'{depth}-back instructions\n\nSame as {depth} numbers ago: O\n'
+                            f'Different: X\nWatch the first {depth} numbers.', 43)
         elif stage.kind == 'video_placeholder':
             self.render('▶\nVideo placeholder', 52, f'Practice starts in {stage.duration:g} s')
         elif stage.kind == 'video' and self.player is None:
@@ -1062,11 +1308,11 @@ class ExperimentDialog(QtWidgets.QDialog):
             return
         if stage.starts_condition:
             self.record('condition_start', stage, when=when, planned=self.offset, pulse=True)
-        if stage.kind == 'digit' or stage.kind == 'video' and stage.trial:
-            self.digit_onset, self.answered = when, False
+        if stage.kind in ('digit', 'problem') or stage.kind == 'video' and stage.trial:
+            self.stimulus_onset, self.answered = when, False
         event = 'video_digit' if stage.kind == 'video' and stage.trial else stage.kind
         self.record(event, stage, when=when, planned=self.offset,
-                    pulse=event in ('digit', 'video_digit', 'video_placeholder'))
+                    pulse=event in ('digit', 'problem', 'video_digit', 'video_placeholder'))
         self.offset += stage.duration
         if self.player is not None:
             pending = 8
@@ -1083,14 +1329,44 @@ class ExperimentDialog(QtWidgets.QDialog):
 
     @staticmethod
     def task_hint(stage):
-        if stage.condition != '3-back':
+        if stage.kind not in ('digit', 'fixation'):
             return ''
+        depth = int(stage.condition[0])
         prefix = 'Practice  ·  ' if stage.block == 0 else ''
-        return prefix + ('Watch the first three numbers' if stage.trial <= 3 else 'Same: O     Different: X')
+        return prefix + (f'Watch the first {depth} numbers' if stage.trial <= depth else 'Same: O     Different: X')
+
+    def show_problem(self, stage, submitted=False):
+        left, right = stage.operands
+        prefix = 'Practice  ·  ' if stage.block == 0 else ''
+        hint = f'Answer submitted: {self.answer_entry}' if submitted else f'Type answer and press Enter: {self.answer_entry}'
+        self.render(f'{left} × {right} = ?', 77, prefix + hint)
+
+    def multiplication_key(self, stage, key):
+        if self.answered:
+            return False
+        if len(key) == 1 and key in '0123456789':
+            self.answer_entry = (self.answer_entry + key)[:6]
+        elif key == 'backspace':
+            self.answer_entry = self.answer_entry[:-1]
+        elif key == 'enter' and self.answer_entry:
+            answer = int(self.answer_entry)
+            when = self.now()
+            self.answered = True
+            self.record('response', stage, when=when, pulse=True, key='ENTER', answer=answer,
+                        correct=int(answer == math.prod(stage.operands)),
+                        rt_ms=round((when - self.stimulus_onset) * 1000, 3))
+        else:
+            return False
+        self.show_problem(stage, self.answered)
+        return True
 
     def on_key(self, key):
         stage = self.current
-        if self.state != 'running' or stage is None or key not in ('o', 'x'):
+        if self.state != 'running' or stage is None:
+            return False
+        if stage.kind == 'problem':
+            return self.multiplication_key(stage, key)
+        if key not in ('o', 'x'):
             return False
         if stage.kind in ('video', 'custom') and stage.condition == self.labels[1] and not stage.trial:
             self.record('response', stage, pulse=True, key=key.upper())
@@ -1100,7 +1376,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         when = self.now()
         self.answered = True
         self.record('response', stage, when=when, pulse=True, key=key.upper(),
-                    correct=int((key == 'o') == stage.target), rt_ms=round((when - self.digit_onset) * 1000, 3))
+                    correct=int((key == 'o') == stage.target), rt_ms=round((when - self.stimulus_onset) * 1000, 3))
         return True
 
     def abort(self):
@@ -1174,6 +1450,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.save_timer.stop()
         self.state = 'idle'
         self.start_button.setEnabled(True)
+        self.settings.setEnabled(True)
         self.output_button.setEnabled(True)
         if complete:
             summary = f'Saved {windows} EEG windows'

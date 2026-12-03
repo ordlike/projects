@@ -10,6 +10,7 @@ from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
 from scipy import io, signal
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
@@ -21,8 +22,18 @@ from sklearn.preprocessing import StandardScaler
 from eeg_experiment import CONDITIONS, FS, UNICORN_CHANNELS, ExperimentDialog, condition_names, read_timeline
 
 SHIN_CHANNELS = ('AFz', 'C3', 'Cz', 'C4', 'Pz', 'O1', 'POz', 'O2')
-REST_COLOR = '#206c90'
-TASK_COLOR = '#c6562a'
+BACKGROUND = '#0f1821'
+PANEL = '#14212c'
+FIELD = '#1c2c39'
+BORDER = '#2b3b49'
+INK = '#e5edf4'
+MUTED = '#9dafbf'
+ACCENT = '#63dfc7'
+ACTIVE = '#294657'
+SELECTED = '#315465'
+REST_COLOR = '#54dfca'
+TASK_COLOR = '#ffc38b'
+CONFUSION_COLORS = LinearSegmentedColormap.from_list('unicorn_teal', (FIELD, '#315d68', ACCENT))
 FIELDS = (
     ('low', 'Band-pass low (Hz)', '0.5'),
     ('high', 'Band-pass high (Hz)', '30'),
@@ -42,34 +53,70 @@ FIELDS = (
 def configure_theme(root):
     style = ttk.Style(root)
     style.theme_use('clam')
-    background, paper, line = '#eef3f7', '#ffffff', '#d6e0e8'
-    ink, muted, accent = '#172735', '#526b7e', '#176570'
     default = font.nametofont('TkDefaultFont', root=root)
-    family = 'Segoe UI' if 'Segoe UI' in font.families(root) else default.actual('family')
+    families = font.families(root)
+    family = next((name for name in ('Malgun Gothic', 'Segoe UI') if name in families), default.actual('family'))
     default.configure(family=family, size=10)
-    root.configure(background=background)
-    style.configure('.', font=(family, 10), foreground=ink, background=background)
-    style.configure('TFrame', background=background)
-    style.configure('Card.TFrame', background=paper)
-    style.configure('TLabel', background=background)
-    style.configure('Muted.TLabel', foreground=muted)
-    style.configure('Card.TLabel', background=paper)
-    style.configure('Title.TLabel', foreground=ink, font=(family, 23, 'bold'))
-    style.configure('Section.TLabel', foreground=ink, font=(family, 14, 'bold'))
-    style.configure('TLabelframe', background=paper, bordercolor=line, relief='solid', borderwidth=1)
-    style.configure('TLabelframe.Label', background=background, foreground=muted, font=(family, 10, 'bold'))
-    style.configure('TButton', padding=(10, 6), background=paper, bordercolor=line, relief='flat', borderwidth=1)
-    style.map('TButton', background=[('active', '#e3edf3')], foreground=[('disabled', '#8194a2')])
-    style.configure('Accent.TButton', background=accent, foreground=paper, bordercolor=accent, font=(family, 10, 'bold'))
-    style.map('Accent.TButton', background=[('disabled', '#dce7ed'), ('pressed', '#0d4b54'), ('active', '#217986')])
-    style.configure('TEntry', fieldbackground='#f8fbfd', bordercolor=line, padding=4)
-    style.configure('TCombobox', fieldbackground='#f8fbfd', arrowcolor=muted, bordercolor=line, padding=4)
-    style.configure('TNotebook', background=background, borderwidth=0, tabmargins=(0, 0, 0, 0))
-    style.configure('TNotebook.Tab', padding=(13, 8), background='#dce7ee', foreground=muted)
-    style.map('TNotebook.Tab', background=[('selected', paper)], foreground=[('selected', accent)])
-    style.configure('Treeview', background=paper, fieldbackground=paper, rowheight=25, bordercolor=line)
-    style.configure('Treeview.Heading', background='#edf3f7', foreground=ink, font=(family, 10, 'bold'))
-    style.map('Treeview', background=[('selected', '#d4e8ed')], foreground=[('selected', ink)])
+    root.configure(background=BACKGROUND)
+    style.configure('.', font=(family, 10), foreground=INK, background=BACKGROUND, focuscolor=ACCENT)
+    style.configure('TFrame', background=BACKGROUND)
+    style.configure('Card.TFrame', background=PANEL)
+    style.configure('TLabel', background=BACKGROUND)
+    style.configure('Muted.TLabel', foreground=MUTED)
+    style.configure('Card.TLabel', background=PANEL)
+    style.configure('Title.TLabel', font=(family, 23, 'bold'))
+    style.configure('Section.TLabel', font=(family, 14, 'bold'))
+    style.configure('TLabelframe', background=PANEL, bordercolor=BORDER, relief='solid', borderwidth=1)
+    style.configure('TLabelframe.Label', background=BACKGROUND, foreground=MUTED, font=(family, 10, 'bold'))
+
+    style.configure('TButton', padding=(10, 6), background=FIELD, bordercolor='#3a4e5e',
+                    lightcolor=FIELD, darkcolor=FIELD, relief='flat', borderwidth=1)
+    style.map('TButton', background=[('disabled', PANEL), ('active', ACTIVE)],
+              foreground=[('disabled', '#8293a3')], bordercolor=[('focus', ACCENT)])
+    style.configure('Accent.TButton', background=ACCENT, foreground='#09241f', bordercolor=ACCENT,
+                    lightcolor=ACCENT, darkcolor=ACCENT, font=(family, 10, 'bold'))
+    style.map('Accent.TButton', background=[('disabled', PANEL), ('pressed', '#54cbb4'), ('active', '#8ae9d7')])
+
+    for widget in ('TEntry', 'TCombobox'):
+        style.configure(widget, padding=4, fieldbackground=FIELD, background=FIELD, bordercolor='#3a4e5e',
+                        lightcolor=FIELD, darkcolor=FIELD, insertcolor=INK, selectbackground=SELECTED,
+                        selectforeground=INK)
+        style.map(widget, fieldbackground=[('disabled', PANEL), ('readonly', FIELD)],
+                  foreground=[('disabled', '#8293a3')], bordercolor=[('focus', ACCENT)])
+    style.configure('TCombobox', arrowcolor=MUTED)
+    style.configure('TRadiobutton', indicatorbackground=FIELD, indicatorforeground=ACCENT)
+    style.map('TRadiobutton', background=[('active', BACKGROUND)])
+    for name, color in (('background', FIELD), ('foreground', INK), ('selectBackground', SELECTED), ('selectForeground', INK)):
+        root.option_add(f'*TCombobox*Listbox.{name}', color)
+
+    style.configure('TNotebook', background=BACKGROUND, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
+                    borderwidth=1)
+    style.configure('TNotebook.Tab', padding=(13, 8), background='#172530', foreground=MUTED, bordercolor=BORDER,
+                    lightcolor=BORDER, darkcolor=BORDER)
+    style.map('TNotebook.Tab', background=[('selected', '#213841'), ('active', ACTIVE)],
+              foreground=[('selected', '#82ead6')], bordercolor=[('selected', '#476a70')])
+    style.configure('Treeview', background=PANEL, fieldbackground=PANEL, foreground=INK, rowheight=25, bordercolor=BORDER)
+    style.configure('Treeview.Heading', background=FIELD, foreground='#b9ccd9', bordercolor=BORDER,
+                    lightcolor=FIELD, darkcolor=FIELD, font=(family, 10, 'bold'))
+    style.map('Treeview', background=[('selected', SELECTED)], foreground=[('selected', INK)])
+    for widget in ('Horizontal.TScale', 'Vertical.TScrollbar'):
+        style.configure(widget, background=FIELD, troughcolor=BACKGROUND, bordercolor=BORDER, arrowcolor=MUTED,
+                        lightcolor=FIELD, darkcolor=FIELD)
+        style.map(widget, background=[('active', ACTIVE)])
+
+
+def style_plot(axis):
+    axis.set_facecolor(PANEL)
+    axis.tick_params(axis='both', which='both', colors=MUTED)
+    axis.xaxis.label.set_color(MUTED)
+    axis.yaxis.label.set_color(MUTED)
+    axis.title.set_color(INK)
+    for spine in axis.spines.values():
+        spine.set_color(BORDER)
+
+
+def style_legend(axis):
+    axis.legend(loc='upper right', fontsize=8, facecolor=PANEL, edgecolor=BORDER, labelcolor=INK)
 
 
 @dataclass(frozen=True)
@@ -418,7 +465,7 @@ class DecoderApp:
         self.spectra_by_start = {}
         self.recording_defaults = {'notch': '60', 'peak': '200'}
         configure_theme(root)
-        root.title('EEG Lab | Rest vs 3-back')
+        root.title('EEG Lab | Experiment and decoding')
         root.minsize(930, 680)
         root.geometry('1110x830')
         frame = ttk.Frame(root, padding=(22, 15))
@@ -427,7 +474,8 @@ class DecoderApp:
         header = ttk.Frame(frame)
         header.pack(fill='x', pady=(0, 9))
         ttk.Label(header, text='EEG Lab', style='Title.TLabel').pack(side='left')
-        ttk.Label(header, text='Rest vs 3-back', style='Muted.TLabel').pack(side='left', padx=13, pady=(7, 0))
+        self.caption = tk.StringVar(master=root, value='Experiment and decoding')
+        ttk.Label(header, textvariable=self.caption, style='Muted.TLabel').pack(side='left', padx=13, pady=(7, 0))
 
         files = ttk.Frame(frame)
         files.pack(fill='x', pady=(0, 6))
@@ -501,7 +549,7 @@ class DecoderApp:
 
         self.model_status = tk.StringVar(master=root)
         ttk.Label(model_tab, textvariable=self.model_status, style='Card.TLabel').pack(anchor='w')
-        self.model_figure = Figure(layout='constrained')
+        self.model_figure = Figure(layout='constrained', facecolor=PANEL)
         self.model_canvas = FigureCanvasTkAgg(self.model_figure, master=model_tab)
         self.model_canvas.get_tk_widget().pack(fill='both', expand=True)
         self.clear_model_plot()
@@ -517,10 +565,12 @@ class DecoderApp:
         self.channel_choice.bind('<<ComboboxSelected>>', self.draw_signal)
         self.offset = ttk.Scale(controls, from_=0, to=0, command=self.draw_signal)
         self.offset.pack(side='left', fill='x', expand=True)
-        self.signal_figure = Figure(layout='constrained')
+        self.signal_figure = Figure(layout='constrained', facecolor=PANEL)
         self.signal_axis, self.psd_axis = self.signal_figure.subplots(2, 1)
         self.signal_axis.set(ylabel='EEG (µV)')
         self.psd_axis.set(xlabel='Frequency (Hz)', ylabel='PSD (µV²/Hz)')
+        for axis in (self.signal_axis, self.psd_axis):
+            style_plot(axis)
         self.signal_canvas = FigureCanvasTkAgg(self.signal_figure, master=self.signal_tab)
         self.signal_canvas.get_tk_widget().pack(fill='both', expand=True)
 
@@ -553,9 +603,10 @@ class DecoderApp:
         marked = bad & np.isfinite(trace)
         if marked.any():
             self.signal_axis.scatter(times[marked], trace[marked], color=TASK_COLOR, s=9, label='Marked samples')
-            self.signal_axis.legend(loc='upper right', fontsize=8)
+            style_legend(self.signal_axis)
         self.signal_axis.set(title=f'{recording.channels[channel]} · Raw EEG', xlabel='Recording time (s)', ylabel='µV')
-        self.signal_axis.grid(alpha=0.2)
+        style_plot(self.signal_axis)
+        self.signal_axis.grid(color=BORDER, linewidth=0.7)
 
         self.psd_axis.clear()
         if start in self.spectra_by_start:
@@ -576,8 +627,9 @@ class DecoderApp:
             self.psd_axis.axvspan(*bounds, color=color, alpha=0.13, label=label)
         x_max = min(fs / 2, max(65, 1.1 * settings.high, settings.notch + 5)) if settings else min(fs / 2, 65)
         self.psd_axis.set(title=title, xlim=(0, x_max), xlabel='Frequency (Hz)', ylabel='µV²/Hz')
-        self.psd_axis.legend(loc='upper right', fontsize=8)
-        self.psd_axis.grid(alpha=0.2)
+        style_plot(self.psd_axis)
+        style_legend(self.psd_axis)
+        self.psd_axis.grid(color=BORDER, linewidth=0.7)
         self.signal_canvas.draw_idle()
 
     def open_selected_window(self, event):
@@ -609,26 +661,30 @@ class DecoderApp:
         bar_axis, matrix_axis = self.model_figure.subplots(1, 2, width_ratios=(3, 2))
         features = [f'{channel} {band}' for band in ('Theta', 'Alpha') for channel in channels]
         values = np.append(weights, bias)
-        colors = [TASK_COLOR if weight > 0 else REST_COLOR for weight in weights] + ['#5f6368']
+        colors = [TASK_COLOR if weight > 0 else REST_COLOR for weight in weights] + [MUTED]
         bars = bar_axis.barh(features + ['Bias'], values, color=colors)
-        bar_axis.bar_label(bars, fmt='%+.3f', padding=3, fontsize=8)
-        bar_axis.axvline(0, color='#444444', linewidth=0.8)
-        bar_axis.axhline(len(channels) - 0.5, color='#b9c8d2', linewidth=0.8)
-        bar_axis.axhline(2 * len(channels) - 0.5, color='#b9c8d2', linewidth=0.8)
+        bar_axis.bar_label(bars, fmt='%+.3f', padding=3, fontsize=8, color=INK)
+        bar_axis.axvline(0, color=MUTED, linewidth=0.8)
+        bar_axis.axhline(len(channels) - 0.5, color=BORDER, linewidth=0.8)
+        bar_axis.axhline(2 * len(channels) - 0.5, color=BORDER, linewidth=0.8)
         bar_axis.invert_yaxis()
         bar_axis.margins(x=0.18)
         bar_axis.set(title='LDA coefficients', xlabel='Weight per standardized feature')
         bar_axis.tick_params(axis='y', labelsize=8)
-        bar_axis.grid(axis='x', alpha=0.2)
+        bar_axis.set_axisbelow(True)
+        bar_axis.grid(axis='x', color=BORDER, linewidth=0.7)
 
         matrix = confusion_matrix(test.labels, predicted, labels=[0, 1])
-        matrix_axis.imshow(matrix, cmap='Blues', vmin=0, vmax=max(1, matrix.max()))
+        matrix_max = max(1, matrix.max())
+        matrix_axis.imshow(matrix, cmap=CONFUSION_COLORS, vmin=0, vmax=matrix_max)
         for row, column in np.ndindex(matrix.shape):
             value = matrix[row, column]
-            color = 'white' if value > matrix.max() / 2 else '#16344a'
+            color = BACKGROUND if value >= 0.75 * matrix_max else INK
             matrix_axis.text(column, row, str(value), ha='center', va='center', color=color, fontsize=14)
         matrix_axis.set(xticks=[0, 1], xticklabels=self.recording.labels, yticks=[0, 1], yticklabels=self.recording.labels,
                         title='Held-out confusion matrix', xlabel='Predicted', ylabel='Actual')
+        for axis in (bar_axis, matrix_axis):
+            style_plot(axis)
         self.model_canvas.draw_idle()
 
     def show_input_format(self):
@@ -687,6 +743,7 @@ class DecoderApp:
                 self.fields[name].set(value)
         self.recording_defaults = defaults
         self.recording = recording
+        self.caption.set(' vs '.join(recording.labels))
         self.source.set(f'{recording.source}  ·  {recording.fs} Hz  ·  {", ".join(recording.channels)}')
         self.schedule_validation()
         names = [f'{i + 1:02}  ·  Block {it.block}  ·  {recording.labels[it.label]}  ·  {it.start / recording.fs:.1f}s'

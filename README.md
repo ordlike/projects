@@ -43,6 +43,7 @@ CSV는 녹음 블록마다 하나씩 생성됩니다. 한 스트림으로 받은
 - 헤드셋 없이 진행해 보려면 **Synthetic rehearsal**을 선택하세요. **Rehearsal speed**의 기본값은 실제 실험과 같은 **1×**이며, 영상 파일 없이 빠르게 점검할 때는 **2×**, **5×**, **10×**를 선택할 수 있습니다. 영상 파일은 1×로 재생됩니다.
 - **Custom task → Save timeline template**로 만든 CSV에서 `condition`, `cue`, `start_s`, `end_s`를 편집하세요. 서로 다른 조건 두 개, 학습 블록 두 개 이상, 평가 블록 한 개를 지정할 수 있습니다. `split`으로 `train`과 `test`를 지정하고, 필요하면 `trim_start_s`, `trim_end_s`를 조정하세요.
 - 실험이 끝난 뒤 **Analyze session**을 누르면 `eeg.csv`와 `segments.csv`가 **Decoding** 탭에 바로 열립니다. `events.csv`에는 자극과 응답 기록이, `windows.csv`에는 분할 결과와 품질 정보가 저장됩니다.
+- **Signal & PSD**에서 구간과 채널을 선택한 뒤 **Filtered PSD**로 현재 대역통과·노치 설정을 적용한 스펙트럼을, **Raw PSD**로 원신호의 스펙트럼을 확인할 수 있습니다. **Notch**를 `0`으로 설정하면 노치 필터가 꺼집니다.
 
 ## 파일 구성
 

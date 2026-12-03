@@ -261,11 +261,25 @@ class Settings:
     shrinkage: str | float
 
 
+def eeg_filter(low, high, notch, fs):
+    if not 0 < low < high < fs / 2 or not 0 <= notch < fs / 2:
+        raise ValueError(f'필터 주파수 범위를 확인하세요. 나이퀴스트 주파수는 {fs / 2:g} Hz입니다.')
+    sos = signal.butter(4, (low, high), fs=fs, btype='bandpass', output='sos')
+    if notch:
+        b, a = signal.iirnotch(notch, Q=30, fs=fs)
+        sos = np.vstack((signal.tf2sos(b, a), sos))
+    return sos, 3 * (2 * len(sos) + 1)
+
+
+def welch_psd(samples, fs, size, overlap):
+    return signal.welch(samples, fs=fs, window='hamming', nperseg=size, noverlap=overlap,
+                        nfft=size, detrend='constant', axis=-1, scaling='density', average='mean')
+
+
 def analysis_parameters(settings, fs, max_duration):
     if not all(np.isfinite(getattr(settings, key)) for key, _, _ in FIELDS):
         raise ValueError('설정값은 유한한 숫자여야 합니다.')
-    if not 0 < settings.low < settings.high < fs / 2 or not 0 <= settings.notch < fs / 2:
-        raise ValueError(f'필터 주파수 범위를 확인하세요. 나이퀴스트 주파수는 {fs / 2:g} Hz입니다.')
+    sos, padlen = eeg_filter(settings.low, settings.high, settings.notch, fs)
     if not (settings.low <= settings.theta_low < settings.theta_high
             <= settings.alpha_low < settings.alpha_high <= settings.high):
         raise ValueError('Theta와 alpha의 주파수 범위는 겹치지 않고 대역통과 범위 안에 있어야 합니다.')
@@ -289,11 +303,6 @@ def analysis_parameters(settings, fs, max_duration):
     if not theta.any() or not alpha.any():
         raise ValueError('각 대역에 주파수 빈이 있도록 Welch 구간을 늘리거나 대역을 조정하세요.')
 
-    sos = signal.butter(4, (settings.low, settings.high), fs=fs, btype='bandpass', output='sos')
-    if settings.notch:
-        b, a = signal.iirnotch(settings.notch, Q=30, fs=fs)
-        sos = np.vstack((signal.tf2sos(b, a), sos))
-    padlen = 3 * (2 * len(sos) + 1)
     if window <= padlen:
         raise ValueError('필터를 적용할 수 있도록 분석 구간을 늘리세요.')
     return window, welch_size, overlap, theta, alpha, sos, padlen
@@ -348,11 +357,7 @@ def extract_windows(recording, settings, *, final=False):
                 continue
             filtered = signal.sosfiltfilt(sos, raw[left:right], axis=0, padlen=padlen)
             chunks = np.stack([filtered[start:start + window].T for start in local])
-            freqs, psd = signal.welch(
-                chunks, fs=fs, window='hamming', nperseg=welch_size,
-                noverlap=overlap, nfft=welch_size, detrend='constant', axis=-1,
-                scaling='density', average='mean',
-            )
+            freqs, psd = welch_psd(chunks, fs, welch_size, overlap)
             power = np.stack((psd[..., theta].sum(axis=-1), psd[..., alpha].sum(axis=-1)), axis=-1)
             power *= freqs[1] - freqs[0]
             features.extend(np.log10(np.maximum(power, np.finfo(float).tiny)).reshape(len(local), -1))
@@ -504,6 +509,7 @@ class DecoderPanel(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self.signal_tab)
         controls = QtWidgets.QHBoxLayout()
         self.interval_choice = QtWidgets.QComboBox()
+        self.interval_choice.setMinimumWidth(235)
         self.interval_choice.currentIndexChanged.connect(self.select_signal_interval)
         controls.addWidget(self.interval_choice)
         self.channel_choice = QtWidgets.QComboBox()
@@ -513,6 +519,11 @@ class DecoderPanel(QtWidgets.QWidget):
         self.offset.setRange(0, 0)
         self.offset.valueChanged.connect(self.draw_signal)
         controls.addWidget(self.offset, 1)
+        self.psd_mode = QtWidgets.QComboBox()
+        self.psd_mode.addItem('Filtered PSD', True)
+        self.psd_mode.addItem('Raw PSD', False)
+        self.psd_mode.currentIndexChanged.connect(self.draw_signal)
+        controls.addWidget(self.psd_mode)
         layout.addLayout(controls)
 
         self.signal_figure = Figure(layout='constrained', facecolor=PANEL)
@@ -524,16 +535,25 @@ class DecoderPanel(QtWidgets.QWidget):
         self.signal_canvas = FigureCanvasQTAgg(self.signal_figure)
         layout.addWidget(self.signal_canvas, 1)
 
+    def preview_window(self, interval):
+        try:
+            seconds = float(self.fields['window'].text())
+        except ValueError:
+            seconds = 4
+        if not np.isfinite(seconds) or seconds <= 0:
+            seconds = 4
+        fs = self.recording.fs
+        return max(1, round(min(seconds, (interval.end - interval.start) / fs) * fs))
+
     def select_signal_interval(self, _index=None, *, sample=None):
         index = self.interval_choice.currentIndex()
         if self.recording is None or index < 0:
             return
         interval = self.recording.intervals[index]
         fs = self.recording.fs
-        duration = self.training[1].duration if self.training else 4
         first = interval.start + round(interval.trim_start * fs) if sample is None else sample
         with QtCore.QSignalBlocker(self.offset):
-            self.offset.setMaximum(max(0, interval.end - interval.start - round(duration * fs)))
+            self.offset.setMaximum(interval.end - interval.start - self.preview_window(interval))
             self.offset.setValue(first - interval.start)
         self.draw_signal()
 
@@ -545,10 +565,8 @@ class DecoderPanel(QtWidgets.QWidget):
         recording = self.recording
         fs = recording.fs
         interval = recording.intervals[interval_index]
-        settings, windows = self.training if self.training else (None, None)
-        duration = windows.duration if windows is not None else 4
         start = interval.start + self.offset.value()
-        stop = min(start + round(duration * fs), interval.end)
+        stop = min(start + self.preview_window(interval), interval.end)
         trace = recording.samples[start:stop, channel]
         bad = recording.bad[start:stop]
         times = np.arange(start, stop) / fs
@@ -564,19 +582,14 @@ class DecoderPanel(QtWidgets.QWidget):
         self.signal_axis.grid(color=BORDER, linewidth=0.7)
 
         self.psd_axis.clear()
-        if start in self.spectra_by_start:
-            frequencies, spectra = self.spectra_by_start[start]
-            spectrum = spectra[channel]
-            title = 'Filtered Welch PSD used for decoding'
-        elif trace.size > 1 and np.isfinite(trace).all():
-            size = min(trace.size, round(settings.welch * fs) if settings else 2 * fs)
-            overlap = int(size * (settings.overlap / 100 if settings else 0.5))
-            frequencies, spectrum = signal.welch(trace, fs=fs, window='hamming', nperseg=size, noverlap=overlap)
-            title = 'Raw Welch PSD preview'
+        try:
+            frequencies, spectrum, title = self.preview_spectrum(interval, channel, start, stop, trace)
+        except ValueError as exc:
+            title = str(exc)
         else:
-            frequencies, spectrum = [], []
-            title = 'PSD unavailable for this preview'
-        self.psd_axis.semilogy(frequencies, np.maximum(spectrum, np.finfo(float).tiny), color=REST_COLOR, linewidth=1.2)
+            self.psd_axis.semilogy(frequencies, np.maximum(spectrum, np.finfo(float).tiny),
+                                   color=REST_COLOR, linewidth=1.2)
+        settings = self.training[0] if self.training else None
         bands = ((settings.theta_low, settings.theta_high), (settings.alpha_low, settings.alpha_high)) if settings else ((4, 8), (8, 12))
         for bounds, color, label in zip(bands, (TASK_COLOR, REST_COLOR), ('Theta', 'Alpha')):
             self.psd_axis.axvspan(*bounds, color=color, alpha=0.13, label=label)
@@ -586,6 +599,48 @@ class DecoderPanel(QtWidgets.QWidget):
         style_legend(self.psd_axis)
         self.psd_axis.grid(color=BORDER, linewidth=0.7)
         self.signal_canvas.draw_idle()
+
+    def preview_spectrum(self, interval, channel, start, stop, trace):
+        fs = self.recording.fs
+        filtered = self.psd_mode.currentData()
+        title = 'Raw Welch PSD preview'
+        if filtered:
+            try:
+                low, high, notch = (float(self.fields[key].text()) for key in ('low', 'high', 'notch'))
+                sos, padlen = eeg_filter(low, high, notch, fs)
+            except ValueError:
+                raise ValueError('Filtered PSD unavailable · Check the filter settings') from None
+            suffix = f' · Notch {notch:g} Hz' if notch else ' · Notch off'
+            if start in self.spectra_by_start:
+                frequencies, spectra = self.spectra_by_start[start]
+                return frequencies, spectra[channel], 'Filtered Welch PSD used for decoding' + suffix
+            title = 'Filtered Welch PSD preview' + suffix
+            bad = self.recording.bad
+            if bad[start:stop].any():
+                raise ValueError('Filtered PSD unavailable · Window contains marked samples')
+            # Use the surrounding clean samples to limit filter transients at the preview edges.
+            before = np.flatnonzero(bad[interval.start:start])
+            after = np.flatnonzero(bad[stop:interval.end])
+            left = interval.start + before[-1] + 1 if before.size else interval.start
+            right = stop + after[0] if after.size else interval.end
+            if right - left <= padlen:
+                raise ValueError('Filtered PSD unavailable · Too few clean samples')
+            series = self.recording.samples[left:right, channel]
+            trace = signal.sosfiltfilt(sos, series, padlen=padlen)[start - left:stop - left]
+        if trace.size < 2 or not np.isfinite(trace).all():
+            raise ValueError('PSD unavailable · Too few finite samples')
+        try:
+            welch = float(self.fields['welch'].text())
+            overlap = float(self.fields['overlap'].text())
+        except ValueError:
+            raise ValueError('PSD unavailable · Check the Welch settings') from None
+        if not np.isfinite(welch) or not 0 <= overlap < 100:
+            raise ValueError('PSD unavailable · Check the Welch settings')
+        size = round(min(welch, trace.size / fs) * fs)
+        if size < 2:
+            raise ValueError('PSD unavailable · Check the Welch settings')
+        frequencies, spectrum = welch_psd(trace, fs, size, int(size * overlap / 100))
+        return frequencies, spectrum, title
 
     def open_selected_window(self, row, _column):
         sample = self.table.item(row, 1).data(QtCore.Qt.ItemDataRole.UserRole)
@@ -729,15 +784,14 @@ class DecoderPanel(QtWidgets.QWidget):
             predicted = validate_model(self.recording, settings, training)
         except ValueError as exc:
             self.validation.setText(str(exc))
-            self.draw_signal()
-            return
-        self.training = (settings, training)
-        self.validation.setText(result_summary(training, predicted, self.recording.labels))
-        self.show_results('Cross-validation', training, predicted)
+        else:
+            self.training = (settings, training)
+            self.validation.setText(result_summary(training, predicted, self.recording.labels))
+            self.show_results('Cross-validation', training, predicted)
+            self.final_button.setEnabled(True)
         interval = self.recording.intervals[self.interval_choice.currentIndex()]
         start = interval.start + self.offset.value()
         self.select_signal_interval(sample=start)
-        self.final_button.setEnabled(True)
 
     def run_final(self):
         settings, training = self.training

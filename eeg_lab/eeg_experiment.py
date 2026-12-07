@@ -9,7 +9,6 @@ import threading
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from itertools import chain
 from pathlib import Path
 from queue import Empty, Full, Queue, SimpleQueue
 
@@ -63,7 +62,6 @@ class Stage:
     operator: str = ''
     cond: str = ''
     segment: int = 0
-    attempt: int = 0
     matrix: four.Matrix | None = None
 
 
@@ -164,8 +162,8 @@ class ExperimentPlan:
     condition_protocol: four.Protocol | four.ConditionRun | None = None
 
 
-def condition_stages(protocol, cond, duration, *, block, segment, attempt=0, digits=(), matrices=()):
-    labels = dict(block=block, condition=four.LABELS[cond], cond=cond, segment=segment, attempt=attempt)
+def condition_stages(protocol, cond, duration, *, block, segment, digits=(), matrices=()):
+    labels = dict(block=block, condition=four.LABELS[cond], cond=cond, segment=segment)
     yield Stage('four_cue', four.CUE_SECONDS, **labels)
     if cond == 'A':
         yield Stage('four_rest', duration, **labels, starts_condition=bool(block), ends_condition=bool(block))
@@ -185,22 +183,13 @@ def condition_stages(protocol, cond, duration, *, block, segment, attempt=0, dig
                             ends_condition=bool(block and trial == len(matrices) and kind == 'matrix_fixation'))
 
 
-def four_stages(protocol, block=0, attempt=1):
-    if block:
-        if block > 1:
-            yield Stage('transition', four.BREAK_SECONDS, block)
-        order = protocol.orders[block - 1]
-        attempt = 0
-    else:
-        order = 'ABCD'
-    practice_key = block or -attempt
-    for slot, cond in enumerate(order, 1):
-        segment = 4 * (block - 1) + slot if block else 0
-        yield from condition_stages(protocol, cond, four.CONDITION_SECONDS if block else 10,
-                                    block=block, segment=segment, attempt=attempt,
-                                    digits=protocol.digits[practice_key], matrices=protocol.matrices.get((practice_key, cond), ()))
-    if not block:
-        yield Stage('practice_check', 4, attempt=attempt)
+def four_stages(protocol, block):
+    if block > 1:
+        yield Stage('transition', four.BREAK_SECONDS, block)
+    for slot, cond in enumerate(protocol.orders[block - 1], 1):
+        yield from condition_stages(protocol, cond, four.CONDITION_SECONDS,
+                                    block=block, segment=4 * (block - 1) + slot,
+                                    digits=protocol.digits[block], matrices=protocol.matrices.get((block, cond), ()))
 
 
 def task_stages(rng, block, duration, *, task=INTERACTIVE, timing=ProtocolTiming(), trims=None):
@@ -281,15 +270,15 @@ def preview_rows(stages, test_block, *, condition_protocol=None):
     rows = []
     inside_condition = False
     names = {'instructions': 'Instructions', 'video_placeholder': 'Intro placeholder',
-             'prepare': 'Get ready', 'transition': 'Break', 'video': 'Video interlude',
-             'practice_check': 'Practice feedback'}
+             'prepare': 'Get ready', 'transition': 'Break', 'video': 'Video interlude'}
     for stage in stages:
         end = time_s + stage.duration
-        final = stage.block in four.TEST_BLOCKS if condition_protocol else stage.block == test_block
+        final = (four.split_for(stage.block, condition_protocol.blocks_per_split) == 'test'
+                 if isinstance(condition_protocol, four.Protocol) else stage.block == test_block)
         phase = ('Recording' if isinstance(condition_protocol, four.ConditionRun) else
                  f'Block {stage.block} · ' + ('Final evaluation' if final else 'Training'))
         if stage.kind == 'four_cue':
-            rows.append((time_s, end, phase if stage.block else 'Practice cue', f'{stage.cond} · Instructions'))
+            rows.append((time_s, end, phase, f'{stage.cond} · Instructions'))
         elif stage.starts_condition:
             rows.append((time_s, end, phase, stage.condition))
             inside_condition = True
@@ -1216,19 +1205,24 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.matrix_trials = QtWidgets.QSpinBox()
         self.matrix_trials.setRange(1, 60)
         self.matrix_trials.setValue(4)
+        self.four_response = QtWidgets.QComboBox()
+        self.four_response.addItem('Number keys', 'numeric')
+        self.four_response.addItem('Mental only', 'mental')
         self.condition_defaults = {
             self.four_trial: self.four_trial.currentIndex(),
             self.four_difficulty: self.four_difficulty.currentIndex(),
             self.four_distance: self.four_distance.value(),
             self.condition_duration: self.condition_duration.value(),
             self.matrix_trials: self.matrix_trials.value(),
+            self.four_response: self.four_response.currentIndex(),
         }
         self.condition_fields = {}
         for i, (label, field) in enumerate((
                 ('Matrix trial length', self.four_trial), ('Matrix difficulty', self.four_difficulty),
                 ('Participant number (X/Y assignment)', self.four_participant),
                 ('Viewing distance', self.four_distance),
-                ('Recording duration', self.condition_duration), ('Matrix trials', self.matrix_trials))):
+                ('Recording duration', self.condition_duration), ('Matrix trials', self.matrix_trials),
+                ('Participant response', self.four_response))):
             signal = field.currentIndexChanged if isinstance(field, QtWidgets.QComboBox) else field.valueChanged
             signal.connect(lambda _: self.preview_timer.start())
             row, col = divmod(i, 2)
@@ -1241,21 +1235,21 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.answer_cue.addItem('Answer value (Korean)', four.ANSWER_VALUE)
         self.condition_defaults[self.answer_cue] = self.answer_cue.currentIndex()
         cue_label = QtWidgets.QLabel('Answer cue')
-        layout.addWidget(cue_label, 3, 0)
-        layout.addWidget(self.answer_cue, 3, 1, 1, 3)
+        layout.addWidget(cue_label, 4, 0)
+        layout.addWidget(self.answer_cue, 4, 1, 1, 3)
         self.four_audio_folder = QtWidgets.QLineEdit()
         audio_label = QtWidgets.QLabel('Answer WAV folder')
-        layout.addWidget(audio_label, 4, 0)
-        layout.addWidget(self.four_audio_folder, 4, 1, 1, 2)
+        layout.addWidget(audio_label, 5, 0)
+        layout.addWidget(self.four_audio_folder, 5, 1, 1, 2)
         choose = QtWidgets.QPushButton('Browse')
         choose.clicked.connect(self.choose_answer_folder)
-        layout.addWidget(choose, 4, 3)
+        layout.addWidget(choose, 5, 3)
         self.audio_fields = (cue_label, self.answer_cue, audio_label, self.four_audio_folder, choose)
         self.answer_cue.currentIndexChanged.connect(self.update_answer_folder_hint)
         self.update_answer_folder_hint()
         self.visualize_answer = QtWidgets.QCheckBox('Visualize answer')
         self.visualize_answer.setToolTip('Show the spoken answer on screen during rehearsal.')
-        layout.addWidget(self.visualize_answer, 5, 0, 1, 4)
+        layout.addWidget(self.visualize_answer, 6, 0, 1, 4)
         return box
 
     def update_answer_folder_hint(self):
@@ -1277,8 +1271,9 @@ class ExperimentDialog(QtWidgets.QDialog):
         if mode == four.PRESET:
             protocol = four.make_protocol(seed, float(self.fields['chunk'].text()), self.four_trial.currentData(),
                                           self.four_difficulty.currentText(), self.four_participant.value(),
-                                          self.four_distance.value())
-            stages = [*four_stages(protocol), *(stage for block in range(1, 9) for stage in four_stages(protocol, block))]
+                                          self.four_distance.value(),
+                                          mental_only=self.four_response.currentData() == 'mental')
+            stages = [stage for block in range(1, len(protocol.orders) + 1) for stage in four_stages(protocol, block)]
             return ExperimentPlan(stages, tuple(four.LABELS.values()), 0, {}, timing, condition_protocol=protocol)
         cond = four.STANDALONE_MODES.get(mode)
         if cond:
@@ -1338,12 +1333,14 @@ class ExperimentDialog(QtWidgets.QDialog):
             elif p.digits:
                 detail = f'{len(p.digits)} trials · Digit 0.5 s → cross 1.5 s · Respond with 0 or 1.'
             else:
-                detail = 'Eyes-open fixation.'
+                detail = 'Look at the center dot with eyes open.'
         elif p:
-            detail = (f'Main run 35:53 · 4 training and 4 evaluation blocks. '
+            minutes, seconds = divmod(round(sum(stage.duration for stage in plan.stages if stage.block)), 60)
+            detail = (f'Main run {minutes}:{seconds:02d} · {p.blocks_per_split} training and '
+                      f'{p.blocks_per_split} evaluation blocks. '
                       f'C/D: {p.trials} × {p.trial_seconds} s, first {p.window:g} s locked, '
-                      f'then {p.trial_seconds - p.window - 2:g} s to respond. '
-                      'Timeline shows one practice attempt. Failed practice is repeated once.')
+                      f'then {p.trial_seconds - p.window - 2:g} s to consider the choices. '
+                      f'{self.four_response.currentText()}.')
         elif task in N_BACK_DEPTH:
             detail = (f'Digit {plan.timing.digit:g} s → cross {plan.timing.fixation:g} s per trial. '
                       f'{self.response_mode.currentText()}.')
@@ -1430,6 +1427,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         matrix = cond in ('C', 'D')
         for field, show in ((self.four_trial, is_four or matrix), (self.four_difficulty, is_four or matrix),
                             (self.four_participant, is_four), (self.four_distance, is_condition),
+                            (self.four_response, is_four),
                             (self.condition_duration, cond in ('A', 'B')), (self.matrix_trials, matrix)):
             for widget in self.condition_fields[field]:
                 widget.setVisible(show)
@@ -1546,7 +1544,9 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.clips = plan.clips
         self.has_video = any(plan.clips.values())
         self.task = task
-        if isinstance(protocol, four.ConditionRun) and protocol.cond == 'A':
+        if isinstance(protocol, four.Protocol) and protocol.mental_only:
+            response_mode = 'mental'
+        elif isinstance(protocol, four.ConditionRun) and protocol.cond == 'A':
             response_mode = 'none'
         else:
             response_mode = 'numeric' if protocol else 'mental' if task in ARITHMETIC else self.response_mode.currentData()
@@ -1587,7 +1587,7 @@ class ExperimentDialog(QtWidgets.QDialog):
                 self.info.update(preset='four_condition', block_orders=protocol.orders, item_set_C=protocol.c_set,
                                  item_set_D=protocol.d_set, plan_sha256=protocol.fingerprint(),
                                  participant_number=self.four_participant.value(), labels=four.LABELS,
-                                 test_blocks=list(four.TEST_BLOCKS))
+                                 test_blocks=list(range(protocol.blocks_per_split + 1, len(protocol.orders) + 1)))
             if bank:
                 from .answer_audio import RATE, answer_name
 
@@ -1688,8 +1688,10 @@ class ExperimentDialog(QtWidgets.QDialog):
                 row['video_file'] = path.name if path else 'placeholder'
                 row['video_time_s'] = self.player.position() if self.player else max(0.0, when - self.clip_started)
             if self.condition_protocol:
-                split = 'recording' if isinstance(self.condition_protocol, four.ConditionRun) else four.split_for(stage.block)
-                row.update(split=split, cond=stage.cond or None, attempt=stage.attempt,
+                protocol = self.condition_protocol
+                split = ('recording' if isinstance(protocol, four.ConditionRun) else
+                         four.split_for(stage.block, protocol.blocks_per_split))
+                row.update(split=split, cond=stage.cond or None, attempt=0,
                            segment=stage.segment or None)
                 if stage.matrix:
                     item = stage.matrix
@@ -1865,25 +1867,17 @@ class ExperimentDialog(QtWidgets.QDialog):
     def activate_four_stage(self, stage):
         kind = stage.kind
         if kind == 'four_cue':
-            instruction = four.INSTRUCTIONS[stage.cond]
+            mental = self.info['response_mode'] == 'mental'
+            instructions = four.MENTAL_INSTRUCTIONS if mental else four.INSTRUCTIONS
+            instruction = instructions[stage.cond]
             if stage.cond == 'D' and self.info['answer_cue'] == four.OPTION_NUMBER:
-                instruction = '가운데 점을 보면서 기다리세요.\n“one”이면 1, “two”면 2를 누르세요.'
+                action = '속으로 고르세요.' if mental else '누르세요.'
+                instruction = f'가운데 점을 보면서 기다리세요.\n“one”이면 1, “two”면 2를 {action}'
             when = self.render(f'{stage.cond} · {stage.condition}\n\n{instruction}', 36)
             if stage.segment == 1:
                 self.info.update(main_planned_s=self.offset, main_host_unix_s=when)
         elif kind == 'transition':
             when = self.render('Take a short break', 52)
-        elif kind == 'practice_check':
-            passed = four.practice_passed(self.events, stage.attempt)
-            if not passed and stage.attempt == 1:
-                feedback = '연습 기준에 미달했습니다. 잠시 후 새 문제로 다시 연습합니다.'
-                self.stages = chain(four_stages(self.condition_protocol, attempt=2), self.stages)
-            else:
-                feedback = ('연습 기준을 통과했습니다. 곧 본 실험을 시작합니다.' if passed else
-                            '연습 기준에 미달했습니다. 계속하면 기록에 표시됩니다. 중단하려면 Esc를 누르세요.')
-                self.info['practice_passed'] = passed
-            when = self.render(feedback, 36)
-            self.record('practice_result', stage, when=when, correct=int(passed))
         elif kind in ('matrix', 'choice'):
             choices = kind == 'choice'
             show_answer = choices and stage.cond == 'D' and self.info.get('visualize_answer', False)
@@ -1891,6 +1885,8 @@ class ExperimentDialog(QtWidgets.QDialog):
             when = self.four_display(matrix=stage.matrix, choices=choices, answer_text=answer_text)
         elif kind == 'digit':
             when = self.four_display(str(stage.number))
+        elif kind == 'four_rest':
+            when = self.four_display()
         elif kind == 'matrix_fixation' and self.answered:
             when = self.now()
         else:
@@ -1918,19 +1914,19 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.stage_timer.start(max(0, math.ceil((self.four_deadline - self.now()) / self.rate * 1000)))
 
     def close_four_stage(self, stage, when):
-        if stage.kind == 'fixation' and stage.target is not None and not self.answered:
+        if stage.kind == 'fixation' and stage.target is not None and self.collect_responses and not self.answered:
             self.record('no_response', stage, when=when, status='no_response')
         elif stage.kind == 'choice':
             cue = self.audio_cues.get(stage)
             if cue is not None and not cue.get('error') and 'end' not in cue:
                 self.answer_state(stage, 'error')
                 self.answer_player.stop()
-            if not self.answered and not (cue and cue.get('error')):
+            if self.collect_responses and not self.answered and not (cue and cue.get('error')):
                 self.record('no_response', stage, when=when, status='no_response')
 
     def four_key(self, event):
         stage = self.current
-        if self.state != 'running' or stage is None:
+        if self.state != 'running' or stage is None or self.info['response_mode'] == 'mental':
             return
         keys = {QtCore.Qt.Key.Key_0: 0, QtCore.Qt.Key.Key_1: 1, QtCore.Qt.Key.Key_2: 2}
         if event.modifiers() & QtCore.Qt.KeyboardModifier.KeypadModifier:
@@ -2063,12 +2059,13 @@ class ExperimentDialog(QtWidgets.QDialog):
             except Exception as exc:
                 success, error = False, str(exc)
             if self.condition_protocol:
-                try:
-                    self.behavior = list(four.summarize_behavior(self.events, self.condition_protocol))
-                    write_csv(self.folder / 'behavior_summary.csv', four.BEHAVIOR_FIELDS,
-                              ([row.get(field) for field in four.BEHAVIOR_FIELDS] for row in self.behavior))
-                except Exception as exc:
-                    success, error = False, str(exc)
+                if self.info['response_mode'] != 'mental':
+                    try:
+                        self.behavior = list(four.summarize_behavior(self.events, self.condition_protocol))
+                        write_csv(self.folder / 'behavior_summary.csv', four.BEHAVIOR_FIELDS,
+                                  ([row.get(field) for field in four.BEHAVIOR_FIELDS] for row in self.behavior))
+                    except Exception as exc:
+                        success, error = False, str(exc)
                 self.info.update(complete=success, reason=error, clock_origin_host_unix_s=self.clock_origin,
                                  end_host_unix_s=ended)
                 try:
@@ -2137,9 +2134,7 @@ class ExperimentDialog(QtWidgets.QDialog):
                 for row in self.behavior:
                     if row['split'] != split or row['accuracy'] is None:
                         continue
-                    meets = row['meets_85_percent']
-                    status = ' (below 85%)' if meets is False else ''
-                    results.append(f'{row["cond"]} {row["correct"]}/{row["normal"]} ({row["accuracy"]:.0%}){status}')
+                    results.append(f'{row["cond"]} {row["correct"]}/{row["normal"]} ({row["accuracy"]:.0%})')
                 if results:
                     summary += f'\n{split.title()} behavior · ' + ' · '.join(results)
         if video:

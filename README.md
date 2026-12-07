@@ -50,6 +50,24 @@ py -3.12 -m venv .venv
 
 **Signal & PSD**에서는 선택한 구간과 채널의 스펙트럼을 **Filtered PSD**와 **Raw PSD**로 볼 수 있습니다. **Notch**를 `0`으로 설정하면 노치 필터가 꺼집니다.
 
+### 4조건 실험
+
+1. **Run experiment → Task source → Four-condition (A/B/C/D)**를 선택합니다. A는 휴식, B는 숫자 2-back, C는 행렬식 암산, D는 같은 형식의 행렬을 보며 음성 정답을 기다리는 과제입니다. B는 같으면 `1`, 다르면 `0`을 누릅니다. C와 D는 선지가 나온 뒤 `1` 또는 `2`를 누릅니다.
+2. **EEG window length**(기본 4초), **Matrix trial length**(기본 15초), **Viewing distance**, **Random seed**를 확인합니다. **Participant number**가 홀수면 문제 세트 X를 C에, Y를 D에 배정하며 짝수면 배정이 반대입니다. **Matrix difficulty**는 파일럿에서 결정해 본 실험에서 동일하게 사용합니다. 카메라는 기본으로 켜져 있고 앱은 EEG, 카메라, 음성 출력 준비가 끝난 뒤 전체 화면을 엽니다.
+3. 정답은 기본으로 내장된 한국어 합성 음성이 읽습니다. eSpeak NG에서 생성한 한국어 숫자 음절을 이어 붙입니다. 원하는 녹음으로 바꾸려면 **Answer WAV folder**에 `det_+367.wav`, `det_-367.wav` 형식의 16-bit PCM WAV를 넣습니다. 앱은 예정된 시행에 필요한 파일을 시작 전에 확인합니다. 장비 없이 화면과 코드만 점검하려면 **Synthetic rehearsal**에서 카메라를 끄고 **Simulate audio in synthetic rehearsal**을 선택하세요.
+4. 연습 뒤 본 실험은 35분 53초입니다. 각 Block은 60초 조건 네 개를 포함하며, Block 1–4로 학습하고 5–8에서 평가합니다. 연습 기준 미달 시 새 문제로 한 번 더 연습합니다. 두 번째도 미달하면 기록에 표시되며, 화면 안내에 따라 `Esc`로 중단할 수 있습니다.
+5. **Analyze session**에서 **C–D**, **A–B**, **A–C**를 선택합니다. C–D는 선지와 음성 전에 해당하는 창을 비교합니다. 창 길이는 실험에서 정해지고, 나머지 설정은 학습용 교차검증을 확인하면서 조정할 수 있습니다. 처음 **Run final evaluation**을 누르면 세션 설정이 확정됩니다. 각 평가 조건 구간에 최소 한 창이 있어야 하고, 가능한 24가지 전체 조건 순서 배정을 비교하는 검정에는 평가 구간 16개 모두에 유효 창이 있어야 합니다. 이 p값은 네 조건에 효과가 없다는 전체 귀무가설에 대한 값입니다.
+
+4조건 세션은 `windows_manifest.csv`에 계획한 창, EEG 샘플 범위와 기록 단계의 제외 사유를 남기고, `behavior_summary.csv`에 조건별 응답 결과를 남깁니다. 평가 단계에서는 `decoding_C-D.json` 같은 보고서에 분석 설정, 창별 예측, 제외 사유, 표준화 값과 LDA 계수가 저장됩니다. 나중에 다시 분석할 때는 `session.json`과 `windows_manifest.csv`가 있는 같은 폴더에서 `eeg.csv`와 `segments.csv`를 엽니다.
+
+4조건 분석에서는 분석 창 이전과 현재의 EEG만 사용하는 인과 필터를 적용합니다. 화면 시각은 앱의 제시 기록을, 음성 시각은 출력 스트림의 추정값을 사용합니다. 본 실험 전 실제 화면과 스피커에서 제시 지연과 음성 가청성을 확인하세요.
+
+### 한 조건만 측정하기
+
+**Run experiment → Task source**에서 **A · Rest**, **B · 2-back**, **C · Determinant**, **D · Listen and select**를 각각 선택할 수 있습니다. A와 B는 **Recording duration**을, C와 D는 **Matrix trial length**와 **Matrix trials**를 사용합니다. 기본값은 조건당 60초이며 시작 안내 화면 4초가 추가됩니다. B는 `0/1`, C와 D는 선지가 나타난 뒤 `1/2`로 응답합니다. D의 정답 음성은 내장 한국어 음성 또는 지정한 WAV 파일을 사용합니다.
+
+단독 세션도 EEG, 이벤트, 창 목록과 `review.mp4`를 저장합니다. B·C·D는 응답 요약도 저장합니다. **Analyze session**에서 전체 파형과 PSD를 볼 수 있습니다. 비교 결과가 필요할 때는 **Four-condition (A/B/C/D)** 또는 **B · Interactive 2-back with Rest**를 선택합니다.
+
 ### 세션 폴더
 
 | 파일 | 내용 |
@@ -73,13 +91,13 @@ py -3.12 -m venv .venv
 | `*_frames.csv` | 영상별 프레임 번호, PC 기록 시각, 영상 내 위치 |
 | `review.mp4` | 실험 시작을 0초로 두고 두 영상과 8채널 EEG를 맞춘 영상 |
 
-MP4는 영상 전용입니다. 동기화는 EEG 샘플의 시각과 앱에서 기록한 카메라 수신·과제 표시 시각을 사용합니다. 카메라 처리 지연은 장비마다 다를 수 있습니다. 녹화나 합본 생성 중 오류가 발생하면 완료 화면과 `session.json`에서 상태를 확인할 수 있습니다.
+4조건 실험의 정답 음성은 `task_audio.wav`와 `review.mp4`에 저장됩니다. 카메라와 과제 화면 원본은 영상 트랙으로 저장합니다. 동기화는 EEG 샘플의 시각과 앱에서 기록한 카메라 수신·과제 표시 시각을 사용합니다. 카메라 처리 지연은 장비마다 다를 수 있습니다. 녹화나 합본 생성 중 오류가 발생하면 완료 화면과 `session.json`에서 상태를 확인할 수 있습니다.
 
 합본의 EEG 그래프는 채널마다 중앙값을 기준선으로 삼고, 세션 내내 같은 µV 눈금을 사용합니다. 품질 표시가 붙은 샘플은 주황색으로 보입니다. EEG 시각을 과제 시간축에 맞출 수 없어 샘플 번호로 추정한 경우, 영상에 **Estimated timing**이 표시됩니다.
 
 ### 리허설과 다른 과제
 
-- **Interactive 2-back**은 처음 두 숫자를 본 뒤 두 칸 전 숫자와 같은지 판단합니다. **Participant response**의 기본값은 **Mental only**이고, **O/X keys**를 선택하면 일치할 때 `O`, 다를 때 `X`로 응답을 기록할 수 있습니다.
+- **B · Interactive 2-back with Rest**는 휴식과 기존 숫자 2-back을 번갈아 실행합니다. 처음 두 숫자를 본 뒤 두 칸 전 숫자와 같은지 판단합니다. **Participant response**의 기본값은 **Mental only**이고, **O/X keys**를 선택하면 일치할 때 `O`, 다를 때 `X`로 응답을 기록할 수 있습니다.
 - **2-digit multiplication**, **3-digit multiplication**, **3-digit addition**에서는 참가자가 문제를 머릿속으로 풉니다. 설정한 시간이 지나면 다음 문제로 자동 진행됩니다. `events.csv`에 제시한 문제와 정답, 제시 시각이 기록됩니다.
 - 앱에서 직접 제시하는 과제는 **Protocol timing**에서 준비·연습·블록 사이 휴식, 학습 블록 수와 평가 조건 쌍 수, 조건별 길이와 EEG 앞뒤 제외 시간, 숫자·십자 또는 곱셈 문제의 표시 시간을 조정할 수 있습니다. **Timeline preview**에서 구간별 시작·종료 시각과 화면 내용을 확인합니다.
 - **Random seed**에 `0`부터 `4294967295`까지의 정수를 입력하면 같은 과제와 설정으로 숫자·문제 및 평가 순서를 다시 생성할 수 있습니다. 비워두면 시작할 때 뽑은 seed를 `session.json`에 저장합니다. Seed가 비어 있을 때 미리보기는 평가 순서의 예시를 보여줍니다.

@@ -12,6 +12,9 @@ __pycache__/
 EEG-sessions/
 EEG_[0-9]*/
 session.json
+four_analysis_settings.json
+decoding_?-?.json
+task_audio.wav
 *.csv
 *.mat
 *.zip

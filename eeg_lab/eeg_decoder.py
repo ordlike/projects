@@ -2,8 +2,10 @@
 
 import csv
 import json
+from collections import Counter
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
+from itertools import permutations
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
@@ -20,6 +22,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from .eeg_experiment import CONDITIONS, FS, UNICORN_CHANNELS, condition_names, read_timeline
+from . import four_condition as four
 
 SHIN_CHANNELS = ('AFz', 'C3', 'Cz', 'C4', 'Pz', 'O1', 'POz', 'O2')
 BACKGROUND = '#0f1821'
@@ -69,6 +72,7 @@ class Interval:
     end: int
     trim_start: float
     trim_end: float
+    cue_start: int | None = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,109 @@ class Recording:
     source: str
     labels: tuple[str, ...] = CONDITIONS
     partial: bool = False
+    four_session: 'FourSession | None' = None
+    comparison: str | None = None
+    standalone_window: float | None = None
+
+
+@dataclass(frozen=True)
+class FourSegment:
+    id: int
+    block: int
+    cond: str
+    start: int
+    end: int
+    cue: int
+    complete: bool
+
+
+@dataclass(frozen=True)
+class FourWindow:
+    start: int | None
+    end: int | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class FourSession:
+    folder: Path
+    window: float
+    trial_seconds: int
+    orders: tuple[str, ...]
+    segments: dict[int, FourSegment]
+    manifest: dict[tuple[str, int, int], FourWindow]
+
+    def covers_test(self, comparison):
+        return all(segment in self.segments and self.segments[segment].complete
+                   for segment, cond in enumerate(''.join(self.orders), 1)
+                   if segment > 16 and cond in comparison)
+
+
+def select_comparison(recording, comparison):
+    classes = comparison.split('–')
+    intervals = [Interval(segment.block, classes.index(segment.cond), segment.start, segment.end, 0, 0, segment.cue)
+                 for segment in recording.four_session.segments.values() if segment.cond in classes]
+    return replace(recording, intervals=intervals, comparison=comparison,
+                   labels=tuple(f'{code} · {four.LABELS[code]}' for code in classes))
+
+
+def load_four_recording(eeg_path, interval_path, samples, bad, metadata):
+    window, trial_seconds = float(metadata['L']), int(metadata['T'])
+    four.check_timing(window, trial_seconds)
+    orders = tuple(metadata['block_orders'])
+    if len(orders) != 8 or set(orders[:4]) != set(four.ORDERS) or set(orders[4:]) != set(four.ORDERS):
+        raise ValueError('Invalid four-condition block assignment.')
+    fs = int(metadata.get('sampling_hz', FS))
+    if fs != FS:
+        raise ValueError('Four-condition sessions must be recorded at 250 Hz.')
+    segments = {}
+    slots = ''.join(orders)
+    if interval_path.is_file():
+        with interval_path.open(encoding='utf-8-sig', newline='') as file:
+            for row in csv.DictReader(file):
+                segment = FourSegment(int(row['segment']), int(row['block']), row['cond'], int(row['start_sample']),
+                                      int(row['end_sample']), int(row['cue_sample']), row['complete'] == '1')
+                if (segment.id in segments or not 1 <= segment.id <= len(slots) or segment.cond != slots[segment.id - 1]
+                        or segment.block != (segment.id - 1) // 4 + 1 or four.split_for(segment.block) != row['split']
+                        or not 0 <= segment.cue <= segment.start < segment.end <= len(samples)):
+                    raise ValueError('Invalid four-condition EEG segment or split.')
+                segments[segment.id] = segment
+    segments = dict(sorted(segments.items()))
+    ordered = list(segments.values())
+    if any(left.end > right.start or left.end > right.cue
+           for left, right in zip(ordered, ordered[1:])):
+        raise ValueError('Four-condition segments or their cue intervals overlap.')
+
+    manifest_path = eeg_path.with_name('windows_manifest.csv')
+    manifest = {}
+    with manifest_path.open(encoding='utf-8-sig', newline='') as file:
+        for row in csv.DictReader(file):
+            comparison, slot, trial = row['comparison'], int(row['segment']), int(row['trial'])
+            key = comparison, slot, trial
+            if (key in manifest or comparison not in four.COMPARISONS or not 1 <= slot <= len(slots)
+                    or row['cond'] != slots[slot - 1] or row['cond'] not in comparison
+                    or int(row['block']) != (slot - 1) // 4 + 1 or row['split'] != four.split_for(int(row['block']))
+                    or float(row['L']) != window):
+                raise ValueError('Invalid four-condition window manifest.')
+            offsets = four.window_offsets(comparison, trial_seconds)
+            if not 1 <= trial <= len(offsets) or float(row['onset_s']) != offsets[trial - 1]:
+                raise ValueError('Invalid trial or onset in the window manifest.')
+            start, end = (int(row[field]) if row[field] else None for field in ('start_sample', 'end_sample'))
+            declared_good = row['valid'] == '1'
+            reason = '' if declared_good else row['reason'] or 'not_recorded'
+            segment = segments.get(slot)
+            if declared_good and (segment is None or start is None or end is None
+                                  or not segment.start <= start < end <= segment.end
+                                  or end - start != round(window * fs)):
+                raise ValueError('A valid manifest window falls outside its recording or has the wrong length.')
+            manifest[key] = FourWindow(start, end, reason)
+    expected = 24 * (four.CONDITION_SECONDS // trial_seconds) * 2
+    if len(manifest) != expected:
+        raise ValueError('The four-condition window manifest is missing planned rows.')
+    session = FourSession(eeg_path.parent, window, trial_seconds, orders, segments, manifest)
+    base = Recording(samples, bad, fs, [], 0, UNICORN_CHANNELS, eeg_path.parent.name,
+                     partial=metadata.get('complete') is not True, four_session=session)
+    return select_comparison(base, four.COMPARISONS[0])
 
 
 def normalize(name):
@@ -149,6 +256,10 @@ def load_csv_recording(eeg_path, interval_path):
     partial = None
     if eeg_path.name == 'eeg.csv' and interval_path == eeg_path.with_name('segments.csv') and metadata.is_file():
         session = json.loads(metadata.read_text(encoding='utf-8'))
+        if isinstance(session, dict) and session.get('preset') == 'four_condition':
+            return load_four_recording(eeg_path, interval_path, samples, bad, session)
+        if isinstance(session, dict) and session.get('preset') == 'standalone_condition':
+            return load_standalone_recording(eeg_path, interval_path, samples, bad, session)
         if isinstance(session, dict) and session.get('complete') is False:
             partial = session
     if partial is None:
@@ -171,6 +282,27 @@ def load_csv_recording(eeg_path, interval_path):
     intervals = validate_intervals(intervals, len(samples))
     return Recording(samples, bad, fs, intervals, test_block, UNICORN_CHANNELS, eeg_path.name, labels,
                      partial is not None)
+
+
+def load_standalone_recording(eeg_path, interval_path, samples, bad, session):
+    cond = session['cond']
+    window = float(session['L'])
+    if cond not in four.LABELS or not np.isfinite(window) or window < 2:
+        raise ValueError('Invalid standalone condition or EEG window.')
+    fs = int(session.get('sampling_hz', FS))
+    if fs != FS:
+        raise ValueError('Standalone sessions must be recorded at 250 Hz.')
+    intervals = []
+    with interval_path.open(encoding='utf-8-sig', newline='') as file:
+        for row in csv.DictReader(file):
+            start, end, cue = (int(row[field]) for field in ('start_sample', 'end_sample', 'cue_sample'))
+            if row['cond'] != cond or row['split'] != 'recording' or not 0 <= cue <= start:
+                raise ValueError('Invalid standalone EEG interval.')
+            intervals.append(Interval(int(row['block']), 0, start, end, 0, 0, cue))
+    intervals = validate_intervals(intervals, len(samples))
+    return Recording(samples, bad, fs, intervals, 0, UNICORN_CHANNELS, eeg_path.parent.name,
+                     (f'{cond} · {four.LABELS[cond]}',), partial=session.get('complete') is not True,
+                     standalone_window=window)
 
 
 def load_shin_recording(eeg_path):
@@ -336,9 +468,144 @@ class Windows:
     duration: float
     frequencies: np.ndarray
     spectra: np.ndarray
+    segments: np.ndarray | None = None
+    exclusions: tuple[dict, ...] = ()
+
+
+def spectral_features(chunks, fs, welch_size, overlap, theta, alpha):
+    frequencies, spectra = welch_psd(chunks, fs, welch_size, overlap)
+    power = np.stack((spectra[..., theta].sum(axis=-1), spectra[..., alpha].sum(axis=-1)), axis=-1)
+    power *= frequencies[1] - frequencies[0]
+    features = np.log10(np.maximum(power, np.finfo(float).tiny)).reshape(len(chunks), -1)
+    return frequencies, spectra, features
+
+
+def window_quality(settings, raw, bad):
+    if bad.any():
+        return 'marked_samples'
+    amplitude = np.ptp(raw, axis=0)
+    if settings.peak > 0 and np.any(amplitude > settings.peak):
+        return 'peak_to_peak_high'
+    if settings.flat > 0 and np.any(amplitude < settings.flat):
+        return 'peak_to_peak_low'
+    return ''
+
+
+def causal_eeg(sos, series):
+    first = np.asarray(series[0]).reshape(1, 1, -1)
+    initial = signal.sosfilt_zi(sos)[:, :, None] * first
+    return signal.sosfilt(sos, series, axis=0, zi=initial)[0]
+
+
+def extract_four_windows(recording, settings, *, final=False, all_slots=False):
+    session, fs = recording.four_session, recording.fs
+    comparison = recording.comparison
+    classes = comparison.split('–')
+    if settings.window != session.window:
+        raise ValueError('The window length is fixed by the recorded four-condition protocol.')
+    window, size, overlap, theta, alpha, sos, _ = analysis_parameters(settings, fs, session.window)
+    offsets = four.window_offsets(comparison, session.trial_seconds)
+    features, labels, blocks, starts, spectra, slots, exclusions = [], [], [], [], [], [], []
+    rejects = np.zeros(2, dtype=int)
+    for slot, cond in enumerate(''.join(session.orders), 1):
+        block = (slot - 1) // 4 + 1
+        chosen = cond in classes
+        if (block in four.TEST_BLOCKS) != final or not (chosen or all_slots):
+            continue
+        label = classes.index(cond) if chosen else -1
+        segment = session.segments.get(slot)
+        if segment is not None:
+            raw = recording.samples[segment.cue:segment.end]
+            bad = recording.bad[segment.cue:segment.end].copy()
+        kept = []
+        for trial, offset in enumerate(offsets, 1):
+            saved = session.manifest.get((comparison, slot, trial))
+            if saved is None and all_slots:
+                # Alternative schedules use the same within-segment grid on all four slots.
+                # The matched manifest, when present, preserves timing and procedural QC.
+                for other in four.COMPARISONS:
+                    if four.window_offsets(other, session.trial_seconds) == offsets:
+                        saved = session.manifest.get((other, slot, trial))
+                        if saved is not None:
+                            break
+            if saved is not None:
+                start, end, reason = saved.start, saved.end, saved.reason
+            elif segment is not None:
+                start = segment.start + round(offset * fs)
+                end, reason = start + window, ''
+            else:
+                start, end, reason = None, None, 'not_recorded'
+            bounded = segment is not None and start is not None and end is not None and segment.start <= start < end <= segment.end
+            if not reason:
+                if bounded:
+                    left, right = start - segment.cue, end - segment.cue
+                    reason = window_quality(settings, raw[left:right], bad[left:right])
+                    if reason in ('peak_to_peak_high', 'peak_to_peak_low'):
+                        bad[left:right] = True
+                else:
+                    reason = 'incomplete_or_short_window'
+            if reason:
+                if chosen:
+                    rejects[label] += 1
+                    exclusions.append(dict(block=block, segment=slot, cond=cond, trial=trial, reason=reason))
+            else:
+                kept.append(start)
+        if not kept:
+            continue
+        # Trim after filtering, so each window can see the cue and earlier clean samples.
+        # Reset after a gap. No samples after a window influence its feature values.
+        edges = np.flatnonzero(np.diff(bad, prepend=True, append=True))
+        for left, right in zip(edges[::2], edges[1::2]):
+            first = segment.cue + left
+            local = [start - first for start in kept if first <= start and start + window <= segment.cue + right]
+            if not local:
+                continue
+            filtered = causal_eeg(sos, raw[left:right])
+            chunks = np.stack([filtered[start:start + window].T for start in local])
+            frequencies, psd, values = spectral_features(chunks, fs, size, overlap, theta, alpha)
+            features.extend(values)
+            spectra.extend(psd)
+            labels.extend([label] * len(local))
+            blocks.extend([block] * len(local))
+            starts.extend((first + start) / fs for start in local)
+            slots.extend([slot] * len(local))
+    if not features:
+        split = 'evaluation' if final else 'training'
+        raise ValueError(f'No usable {split} windows · {rejects.sum()} excluded.')
+    return Windows(np.asarray(features), np.asarray(labels), np.asarray(blocks), np.asarray(starts), rejects,
+                   window / fs, frequencies, np.asarray(spectra), np.asarray(slots), tuple(exclusions))
+
+
+def final_pair(all_windows):
+    selected = all_windows.labels >= 0
+    if np.unique(all_windows.labels[selected]).size != 2:
+        raise ValueError('Final evaluation needs usable windows from both conditions.')
+    return replace(all_windows, features=all_windows.features[selected], labels=all_windows.labels[selected],
+                   blocks=all_windows.blocks[selected], starts=all_windows.starts[selected],
+                   spectra=all_windows.spectra[selected], segments=all_windows.segments[selected])
+
+
+def test_randomization(recording, windows, predicted, observed):
+    session = recording.four_session
+    if not all(slot in session.segments and session.segments[slot].complete for slot in range(17, 33)):
+        return None
+    if set(windows.segments.tolist()) != set(range(17, 33)):
+        return None
+    classes = recording.comparison.split('–')
+    scores = []
+    for alternative in permutations(four.ORDERS):
+        conds = ''.join(alternative)
+        labels = np.asarray([classes.index(conds[slot - 17]) if conds[slot - 17] in classes else -1
+                             for slot in windows.segments])
+        use = labels >= 0
+        cm = confusion_matrix(labels[use], predicted[use], labels=[0, 1])
+        scores.append(np.mean(cm.diagonal() / cm.sum(axis=1)))
+    return sum(score >= observed - 1e-12 for score in scores) / len(scores)
 
 
 def extract_windows(recording, settings, *, final=False):
+    if recording.four_session:
+        return extract_four_windows(recording, settings, final=final)
     fs = recording.fs
     intervals = [interval for interval in recording.intervals if (interval.block == recording.test_block) == final]
     if not intervals:
@@ -356,14 +623,10 @@ def extract_windows(recording, settings, *, final=False):
         kept = []
         for start in range(first, last - window + 1, window):
             end = start + window
-            if bad[start:end].any():
-                rejected[interval.label] += 1
-                continue
-            amplitude = np.ptp(raw[start:end], axis=0)
-            too_large = settings.peak > 0 and np.any(amplitude > settings.peak)
-            too_flat = settings.flat > 0 and np.any(amplitude < settings.flat)
-            if too_large or too_flat:
-                bad[start:end] = True
+            reason = window_quality(settings, raw[start:end], bad[start:end])
+            if reason:
+                if reason != 'marked_samples':
+                    bad[start:end] = True
                 rejected[interval.label] += 1
             else:
                 kept.append(start)
@@ -377,10 +640,8 @@ def extract_windows(recording, settings, *, final=False):
                 continue
             filtered = signal.sosfiltfilt(sos, raw[left:right], axis=0, padlen=padlen)
             chunks = np.stack([filtered[start:start + window].T for start in local])
-            freqs, psd = welch_psd(chunks, fs, welch_size, overlap)
-            power = np.stack((psd[..., theta].sum(axis=-1), psd[..., alpha].sum(axis=-1)), axis=-1)
-            power *= freqs[1] - freqs[0]
-            features.extend(np.log10(np.maximum(power, np.finfo(float).tiny)).reshape(len(local), -1))
+            freqs, psd, values = spectral_features(chunks, fs, welch_size, overlap, theta, alpha)
+            features.extend(values)
             spectra.extend(psd)
             labels.extend([interval.label] * len(local))
             blocks.extend([interval.block] * len(local))
@@ -398,7 +659,12 @@ def decoder(settings):
 
 
 def validate_model(recording, settings, training):
-    expected = {interval.block for interval in recording.intervals} - {recording.test_block}
+    if recording.four_session:
+        expected = set(four.TRAIN_BLOCKS)
+        if any(np.unique(training.labels[training.blocks == block]).size != 2 for block in expected):
+            raise ValueError('Each of the four training blocks needs a usable window from both conditions.')
+    else:
+        expected = {interval.block for interval in recording.intervals} - {recording.test_block}
     if len(expected) < 2:
         raise ValueError('Cross-validation needs at least two recorded training blocks.')
     if set(training.blocks) != expected:
@@ -417,11 +683,49 @@ def result_summary(windows, predicted, conditions=CONDITIONS):
     correct = np.trace(matrix)
     accuracy = correct / len(windows.labels)
     balanced = f'{np.mean(matrix.diagonal() / counts):.1%}' if counts.all() else 'needs both classes'
-    return (
+    summary = (
         f'Accuracy {accuracy:.1%} ({correct}/{len(windows.labels)})   ·   Balanced accuracy {balanced}\n'
         f'{conditions[0]}: {counts[0]} kept, {windows.rejected[0]} excluded   ·   '
         f'{conditions[1]}: {counts[1]} kept, {windows.rejected[1]} excluded'
     )
+    if windows.segments is not None:
+        summary += '   ·   Recall ' + ' / '.join(f'{matrix[i, i] / count:.1%}' if count else 'n/a'
+                                                  for i, count in enumerate(counts))
+        causes = Counter(row['reason'] for row in windows.exclusions)
+        if causes:
+            summary += '\nExcluded · ' + ', '.join(f'{count} {reason.replace("_", " ")}'
+                                                    for reason, count in sorted(causes.items()))
+    return summary
+
+
+def write_four_result(recording, settings, model, training, test, predicted, scores, p_value):
+    cm = confusion_matrix(test.labels, predicted, labels=[0, 1])
+    counts = cm.sum(axis=1)
+    recall = cm.diagonal() / counts
+    lda = model.named_steps['lineardiscriminantanalysis']
+    scaler = model.named_steps['standardscaler']
+
+    def ids(windows):
+        return [dict(block=int(block), segment=int(segment), start_sample=round(start * recording.fs),
+                     condition=recording.labels[label])
+                for block, segment, start, label in zip(windows.blocks, windows.segments, windows.starts, windows.labels)]
+
+    prediction_rows = ids(test)
+    for row, label, score in zip(prediction_rows, predicted, scores):
+        row.update(prediction=recording.labels[label], lda_score=float(score))
+    output = dict(comparison=recording.comparison, settings=asdict(settings), labels=recording.labels,
+                  training_windows=ids(training), test_windows=prediction_rows,
+                  exclusions={'train': training.exclusions, 'test': test.exclusions},
+                  accuracy=float(np.trace(cm) / cm.sum()), balanced_accuracy=float(recall.mean()),
+                  recall=recall.tolist(), confusion_matrix=cm.tolist(), kept_by_condition=counts.tolist(),
+                  permutation_p=p_value, permutation_design='24 complete test schedule assignments under a global sharp null',
+                  feature_order=[f'{channel} {band}' for channel in recording.channels for band in ('theta', 'alpha')],
+                  lda_weights=lda.coef_[0].tolist(), lda_intercept=float(lda.intercept_[0]),
+                  training_mean=scaler.mean_.tolist(), training_scale=scaler.scale_.tolist())
+    path = recording.four_session.folder / f'decoding_{recording.comparison.replace("–", "-")}.json'
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding='utf-8')
+    temporary.replace(path)
 
 
 class DecoderPanel(QtWidgets.QWidget):
@@ -431,6 +735,8 @@ class DecoderPanel(QtWidgets.QWidget):
         self.signal_intervals = []
         self.training = None
         self.spectra_by_start = {}
+        self.legacy_settings = None
+        self.frozen_settings = None
         self.recording_defaults = {'notch': '60', 'peak': '200'}
         self.validation_timer = QtCore.QTimer(self, singleShot=True, interval=300)
         self.validation_timer.timeout.connect(self.run_validation)
@@ -473,9 +779,16 @@ class DecoderPanel(QtWidgets.QWidget):
         self.shrinkage.currentTextChanged.connect(self.schedule_validation)
         settings_layout.addWidget(QtWidgets.QLabel('LDA shrinkage (auto or 0–1)'), 3, 0, 1, 2)
         settings_layout.addWidget(self.shrinkage, 3, 2, 1, 2)
-        reset = QtWidgets.QPushButton('Reset defaults')
-        reset.clicked.connect(self.reset_settings)
-        settings_layout.addWidget(reset, 3, 6, 1, 2, QtCore.Qt.AlignmentFlag.AlignRight)
+        self.reset = QtWidgets.QPushButton('Reset defaults')
+        self.reset.clicked.connect(self.reset_settings)
+        settings_layout.addWidget(self.reset, 3, 6, 1, 2, QtCore.Qt.AlignmentFlag.AlignRight)
+        self.comparison = QtWidgets.QComboBox()
+        for pair in four.COMPARISONS:
+            names = ' vs '.join(four.LABELS[cond] for cond in pair.split('–'))
+            self.comparison.addItem(f'{pair} · {names}', pair)
+        self.comparison.currentIndexChanged.connect(self.change_comparison)
+        self.comparison.hide()
+        settings_layout.addWidget(self.comparison, 4, 0, 1, 4)
         layout.addWidget(settings)
 
         self.validation = QtWidgets.QLabel('Leave-one-block-out validation')
@@ -642,14 +955,19 @@ class DecoderPanel(QtWidgets.QWidget):
             if bad[start:stop].any():
                 raise ValueError('Filtered PSD unavailable · Window contains marked samples')
             # Use the surrounding clean samples to limit filter transients at the preview edges.
-            before = np.flatnonzero(bad[interval.start:start])
+            context = interval.start if interval.cue_start is None else interval.cue_start
+            before = np.flatnonzero(bad[context:start])
             after = np.flatnonzero(bad[stop:interval.end])
-            left = interval.start + before[-1] + 1 if before.size else interval.start
-            right = stop + after[0] if after.size else interval.end
+            left = context + before[-1] + 1 if before.size else context
+            causal = self.recording.four_session is not None or self.recording.standalone_window is not None
+            right = stop if causal else stop + after[0] if after.size else interval.end
             if right - left <= padlen:
                 raise ValueError('Filtered PSD unavailable · Too few clean samples')
             series = self.recording.samples[left:right, channel]
-            trace = signal.sosfiltfilt(sos, series, padlen=padlen)[start - left:stop - left]
+            if causal:
+                trace = causal_eeg(sos, series[:, None])[start - left:stop - left, 0]
+            else:
+                trace = signal.sosfiltfilt(sos, series, padlen=padlen)[start - left:stop - left]
         if trace.size < 2 or not np.isfinite(trace).all():
             raise ValueError('PSD unavailable · Too few finite samples')
         try:
@@ -726,6 +1044,8 @@ class DecoderPanel(QtWidgets.QWidget):
             'block,condition,start_s,end_s\n1,Rest,0,60\n1,3-back,60,120\n\n'
             'Use any two condition names and at least three blocks. The optional split column takes train or test. '
             'The highest block ID is held out if split is omitted. Optional trim_start_s and trim_end_s control the window margins.\n\n'
+            'For sessions recorded by the app with one or four conditions, open the matching EEG and segment CSVs '
+            'with session.json in the same folder.\n\n'
             'For Shin Dataset A, select the EEG ZIP or cnt_nback.mat with mrk_nback.mat in the same folder. '
             'Shin presets use a 50 Hz notch and a 500 µV peak-to-peak limit.')
 
@@ -733,8 +1053,9 @@ class DecoderPanel(QtWidgets.QWidget):
         self.load_recording(make_demo_recording)
 
     def open_experiment_recording(self, folder, window_seconds):
-        self.fields['window'].setText(f'{window_seconds:g}')
-        self.load_recording(load_csv_recording, folder / 'eeg.csv', folder / 'segments.csv')
+        opened = self.load_recording(load_csv_recording, folder / 'eeg.csv', folder / 'segments.csv')
+        if opened and not self.recording.four_session and self.recording.standalone_window is None:
+            self.fields['window'].setText(f'{window_seconds:g}')
 
     def reset_settings(self):
         for name, _, default in FIELDS:
@@ -762,26 +1083,73 @@ class DecoderPanel(QtWidgets.QWidget):
     def load_recording(self, loader, *paths):
         try:
             recording = loader(*paths)
-        except (OSError, ValueError, KeyError, NotImplementedError, csv.Error, BadZipFile) as exc:
+            settings = None
+            if recording.four_session:
+                lock = recording.four_session.folder / 'four_analysis_settings.json'
+                if lock.is_file():
+                    settings = Settings(**json.loads(lock.read_text(encoding='utf-8')))
+                    if settings.window != recording.four_session.window or settings.shrinkage != 'auto':
+                        raise ValueError('The saved analysis settings do not match the recorded protocol.')
+                    analysis_parameters(settings, recording.fs, recording.four_session.window)
+        except (OSError, ValueError, KeyError, TypeError, NotImplementedError, csv.Error, BadZipFile) as exc:
             QtWidgets.QMessageBox.critical(self, 'Could not open recording', str(exc))
             return
         self.recording = None
+        condition_protocol = recording.four_session is not None or recording.standalone_window is not None
+        if condition_protocol and self.legacy_settings is None:
+            self.legacy_settings = ({name: field.text() for name, field in self.fields.items()},
+                                    self.shrinkage.currentText(), self.recording_defaults)
+        elif not condition_protocol and self.legacy_settings is not None:
+            fields, shrinkage, self.recording_defaults = self.legacy_settings
+            for name, value in fields.items():
+                self.fields[name].setText(value)
+            self.shrinkage.setCurrentText(shrinkage)
+            self.legacy_settings = None
         defaults = {'notch': '50', 'peak': '500'} if recording.channels == SHIN_CHANNELS else {'notch': '60', 'peak': '200'}
         for name, value in defaults.items():
             if self.fields[name].text() == self.recording_defaults[name]:
                 self.fields[name].setText(value)
         self.recording_defaults = defaults
+        self.frozen_settings = settings
+        self.comparison.setVisible(recording.four_session is not None)
+        if recording.four_session:
+            self.recording_defaults['window'] = str(recording.four_session.window)
+            self.reset_settings()
+            if settings is not None:
+                for name, field in self.fields.items():
+                    field.setText(str(getattr(settings, name)))
+            with QtCore.QSignalBlocker(self.comparison):
+                self.comparison.setCurrentIndex(0)
+        self.set_settings_editable(recording.four_session is not None)
+        if recording.standalone_window is not None:
+            self.recording_defaults['window'] = str(recording.standalone_window)
+            self.reset_settings()
+        self.show_recording(recording)
+        return True
+
+    def set_settings_editable(self, four_session):
+        for name, field in self.fields.items():
+            field.setReadOnly(self.frozen_settings is not None or four_session and name == 'window')
+        self.shrinkage.setEnabled(not four_session)
+        self.reset.setEnabled(self.frozen_settings is None)
+
+    def change_comparison(self):
+        if self.recording and self.recording.four_session:
+            self.show_recording(select_comparison(self.recording, self.comparison.currentData()))
+
+    def show_recording(self, recording):
         self.recording = recording
         labels = ' vs '.join(recording.labels)
         source = 'Partial session  ·  ' if recording.partial else ''
         self.source.setText(f'{source}{labels}  ·  {recording.source}  ·  {recording.fs} Hz  ·  {", ".join(recording.channels)}')
         self.signal_intervals = recording.intervals
-        if recording.partial:
+        show_full = recording.partial or recording.four_session is not None or recording.standalone_window is not None
+        if show_full:
             self.signal_intervals = [Interval(0, -1, 0, len(recording.samples), 0, 0), *recording.intervals]
         self.schedule_validation()
         names = [f'{i + 1:02}  ·  Block {it.block}  ·  {recording.labels[it.label]}  ·  {it.start / recording.fs:.1f}s'
                  for i, it in enumerate(recording.intervals)]
-        if recording.partial:
+        if show_full:
             names.insert(0, 'Full recording')
         with QtCore.QSignalBlocker(self.interval_choice), QtCore.QSignalBlocker(self.channel_choice):
             self.interval_choice.clear()
@@ -798,13 +1166,24 @@ class DecoderPanel(QtWidgets.QWidget):
         self.spectra_by_start.clear()
         self.final_button.setEnabled(False)
         self.validation.setText('Calculating…')
-        self.final.setText('Run after choosing the analysis settings.')
+        self.final.setText('Analysis settings locked for this session.' if self.frozen_settings else
+                           'Run after choosing the analysis settings.')
         self.details.setText('Window predictions')
         self.table.setRowCount(0)
         self.clear_model_plot()
+        if self.recording.standalone_window is not None:
+            self.validation_timer.stop()
+            self.validation.setText('Single-condition recording · Signal & PSD')
+            self.final.setText('Classifying conditions requires a recording with two or more conditions.')
+            if 0 <= self.interval_choice.currentIndex() < len(self.signal_intervals):
+                interval = self.signal_intervals[self.interval_choice.currentIndex()]
+                self.select_signal_interval(sample=interval.start + self.offset.value())
+            return
         self.validation_timer.start()
 
     def run_validation(self):
+        if self.recording is None or self.recording.standalone_window is not None:
+            return
         try:
             values = {key: float(field.text()) for key, field in self.fields.items()}
             shrinkage = self.shrinkage.currentText().strip().lower()
@@ -819,7 +1198,12 @@ class DecoderPanel(QtWidgets.QWidget):
             self.training = (settings, training)
             self.validation.setText(result_summary(training, predicted, self.recording.labels))
             self.show_results('Cross-validation', training, predicted)
-            if self.recording.partial:
+            if self.recording.four_session:
+                if self.recording.four_session.covers_test(self.recording.comparison):
+                    self.final_button.setEnabled(True)
+                else:
+                    self.final.setText('Final evaluation needs all scheduled test intervals for this comparison.')
+            elif self.recording.partial:
                 try:
                     test = extract_windows(self.recording, settings, final=True)
                     if np.unique(test.labels).size < 2:
@@ -835,19 +1219,56 @@ class DecoderPanel(QtWidgets.QWidget):
         self.select_signal_interval(sample=start)
 
     def run_final(self):
+        if self.training is None:
+            return
         settings, training = self.training
+        recording = self.recording
+        p_value = None
         try:
-            test = extract_windows(self.recording, settings, final=True)
+            if recording.four_session:
+                self.freeze_four_settings(settings)
+                evaluation = extract_four_windows(recording, settings, final=True, all_slots=True)
+                test = final_pair(evaluation)
+                if np.unique(test.segments).size != 8:
+                    raise ValueError('Final evaluation needs at least one usable window in each of the eight test intervals.')
+            else:
+                test = extract_windows(recording, settings, final=True)
             model = decoder(settings).fit(training.features, training.labels)
             predicted = model.predict(test.features)
             scores = model.decision_function(test.features)
-        except ValueError as exc:
+            if recording.four_session:
+                cm = confusion_matrix(test.labels, predicted, labels=[0, 1])
+                balanced = np.mean(cm.diagonal() / cm.sum(axis=1))
+                p_value = test_randomization(recording, evaluation, model.predict(evaluation.features), balanced)
+        except (OSError, ValueError) as exc:
             self.final.setText(str(exc))
             return
-        self.final.setText(result_summary(test, predicted, self.recording.labels))
+        summary = result_summary(test, predicted, recording.labels)
+        if recording.four_session:
+            summary += (f'\nSchedule randomization p = {p_value:.4f} · global null (24 assignments)' if p_value is not None
+                        else '\nSchedule randomization needs usable windows in all 16 test intervals.')
+            try:
+                write_four_result(recording, settings, model, training, test, predicted, scores, p_value)
+            except OSError as exc:
+                summary += f'\nCould not save the decoding report · {exc}'
+        self.final.setText(summary)
         self.show_results('Final evaluation', test, predicted, scores)
         self.draw_model_plot(model, test, predicted)
         self.tabs.setCurrentWidget(self.results_tab)
+
+    def freeze_four_settings(self, settings):
+        if self.frozen_settings is not None:
+            return
+        path = self.recording.four_session.folder / 'four_analysis_settings.json'
+        values = json.dumps(asdict(settings), indent=2)
+        try:
+            with path.open('x', encoding='utf-8') as file:
+                file.write(values)
+        except FileExistsError:
+            if json.loads(path.read_text(encoding='utf-8')) != asdict(settings):
+                raise ValueError('Another analysis locked this session with different settings. Reopen the recording.')
+        self.frozen_settings = settings
+        self.set_settings_editable(True)
 
     def show_results(self, title, windows, predicted, scores=None):
         self.details.setText(f'{title}   ·   Double-click a row to inspect the signal and PSD.')

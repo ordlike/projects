@@ -9,18 +9,21 @@ import threading
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
 from queue import Empty, Full, Queue, SimpleQueue
 
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from . import four_condition as four
+
 
 FS = 250
 UNICORN_CHANNELS = ('Fz', 'C3', 'Cz', 'C4', 'Pz', 'PO7', 'Oz', 'PO8')
 CONDITIONS = ('Rest', '3-back')
 INTERACTIVE, TWO_BACK, TWO_DIGIT_MULTIPLICATION, MULTIPLICATION, ADDITION, SINGLE_VIDEO, BLOCK_VIDEOS, CUSTOM = TASK_MODES = (
-    'Interactive 3-back', 'Interactive 2-back', '2-digit multiplication', '3-digit multiplication', '3-digit addition',
+    'Interactive 3-back', 'B · Interactive 2-back with Rest', '2-digit multiplication', '3-digit multiplication', '3-digit addition',
     'Single timeline video', 'Videos by block', 'Custom task',
 )
 N_BACK_DEPTH = {INTERACTIVE: 3, TWO_BACK: 2}
@@ -56,6 +59,10 @@ class Stage:
     trims: tuple[float, float] | None = None
     operands: tuple[int, int] | None = None
     operator: str = ''
+    cond: str = ''
+    segment: int = 0
+    attempt: int = 0
+    matrix: four.Matrix | None = None
 
 
 @dataclass(frozen=True)
@@ -147,11 +154,51 @@ class ProtocolTiming:
 @dataclass(frozen=True)
 class ExperimentPlan:
     stages: list[Stage]
-    labels: tuple[str, str]
+    labels: tuple[str, ...]
     test_block: int
     clips: dict[int, Path | None]
     timing: ProtocolTiming
     intro: float = 0
+    condition_protocol: four.Protocol | four.ConditionRun | None = None
+
+
+def condition_stages(protocol, cond, duration, *, block, segment, attempt=0, digits=(), matrices=()):
+    labels = dict(block=block, condition=four.LABELS[cond], cond=cond, segment=segment, attempt=attempt)
+    yield Stage('four_cue', four.CUE_SECONDS, **labels)
+    if cond == 'A':
+        yield Stage('four_rest', duration, **labels, starts_condition=bool(block), ends_condition=bool(block))
+    elif cond == 'B':
+        for trial, (digit, target) in enumerate(digits, 1):
+            yield Stage('digit', .5, **labels, trial=trial, number=digit, target=target,
+                        starts_condition=bool(block and trial == 1))
+            yield Stage('fixation', 1.5, **labels, trial=trial, number=digit, target=target,
+                        ends_condition=bool(block and trial == len(digits)))
+    else:
+        for trial, matrix in enumerate(matrices, 1):
+            timings = (('matrix', protocol.window), ('choice', protocol.trial_seconds - protocol.window - 2),
+                       ('matrix_fixation', 2))
+            for kind, seconds in timings:
+                yield Stage(kind, seconds, **labels, trial=trial, matrix=matrix,
+                            starts_condition=bool(block and trial == 1 and kind == 'matrix'),
+                            ends_condition=bool(block and trial == len(matrices) and kind == 'matrix_fixation'))
+
+
+def four_stages(protocol, block=0, attempt=1):
+    if block:
+        if block > 1:
+            yield Stage('transition', four.BREAK_SECONDS, block)
+        order = protocol.orders[block - 1]
+        attempt = 0
+    else:
+        order = 'ABCD'
+    practice_key = block or -attempt
+    for slot, cond in enumerate(order, 1):
+        segment = 4 * (block - 1) + slot if block else 0
+        yield from condition_stages(protocol, cond, four.CONDITION_SECONDS if block else 10,
+                                    block=block, segment=segment, attempt=attempt,
+                                    digits=protocol.digits[practice_key], matrices=protocol.matrices.get((practice_key, cond), ()))
+    if not block:
+        yield Stage('practice_check', 4, attempt=attempt)
 
 
 def task_stages(rng, block, duration, *, task=INTERACTIVE, timing=ProtocolTiming(), trims=None):
@@ -227,16 +274,21 @@ def make_protocol(seed, video_seconds, *, task=INTERACTIVE, timing=ProtocolTimin
     return stages
 
 
-def preview_rows(stages, test_block):
+def preview_rows(stages, test_block, *, condition_protocol=None):
     time_s = 0.0
     rows = []
     inside_condition = False
     names = {'instructions': 'Instructions', 'video_placeholder': 'Intro placeholder',
-             'prepare': 'Get ready', 'transition': 'Break', 'video': 'Video interlude'}
+             'prepare': 'Get ready', 'transition': 'Break', 'video': 'Video interlude',
+             'practice_check': 'Practice feedback'}
     for stage in stages:
         end = time_s + stage.duration
-        phase = f'Block {stage.block} · ' + ('Final evaluation' if stage.block == test_block else 'Training')
-        if stage.starts_condition:
+        final = stage.block in four.TEST_BLOCKS if condition_protocol else stage.block == test_block
+        phase = ('Recording' if isinstance(condition_protocol, four.ConditionRun) else
+                 f'Block {stage.block} · ' + ('Final evaluation' if final else 'Training'))
+        if stage.kind == 'four_cue':
+            rows.append((time_s, end, phase if stage.block else 'Practice cue', f'{stage.cond} · Instructions'))
+        elif stage.starts_condition:
             rows.append((time_s, end, phase, stage.condition))
             inside_condition = True
         elif inside_condition or (not stage.block and stage.condition and rows and rows[-1][2] == 'Practice'):
@@ -610,7 +662,13 @@ def write_csv(path, fields, rows):
             temporary.unlink(missing_ok=True)
 
 
-def export_session(folder, capture, events, origin, window_samples, info, *, ended=None):
+def write_session_info(folder, info):
+    temporary = folder / '.session-json.tmp'
+    temporary.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding='utf-8')
+    temporary.replace(folder / 'session.json')
+
+
+def export_session(folder, capture, events, origin, window_samples, info, *, ended=None, condition_protocol=None):
     data = np.concatenate(capture.parts) if capture.parts else np.empty((0, 12))
     times = np.maximum.accumulate(data[:, 9])
     indices = {int(marker): index for index, marker in enumerate(data[:, 11]) if marker}
@@ -625,7 +683,11 @@ def export_session(folder, capture, events, origin, window_samples, info, *, end
         event['marker_sample'] = indices.get(event.get('marker'))
         if info['mode'] == 'lsl' and event.get('marker') is not None:
             event['marker_sample'] = event['sample']
-    write_csv(folder / 'events.csv', EVENT_FIELDS, ([event.get(key) for key in EVENT_FIELDS] for event in events))
+    event_fields = (*EVENT_FIELDS, *four.EVENT_FIELDS) if condition_protocol else EVENT_FIELDS
+    write_csv(folder / 'events.csv', event_fields, ([event.get(key) for key in event_fields] for event in events))
+    if condition_protocol:
+        return export_four_session(folder, data, events, sample_at(origin) if origin is not None else None,
+                                   int(np.searchsorted(times, ended)), info, condition_protocol)
 
     segments = []
     clock_sample = sample_at(origin) if origin is not None else None
@@ -687,7 +749,99 @@ def export_session(folder, capture, events, origin, window_samples, info, *, end
                 timing=('Video sessions use observed presentation times on the EEG sample clock.'
                         if info['video_playback'] else 'Window boundaries use the planned schedule on the EEG sample clock.')
                        + ' events.csv includes software display-command times and stream marker samples.')
-    (folder / 'session.json').write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding='utf-8')
+    write_session_info(folder, info)
+    return len(segments), len(windows)
+
+
+def export_four_session(folder, data, events, clock_sample, stop_sample, info, protocol):
+    cues, starts, ends, onsets, choices = {}, {}, {}, {}, {}
+    bad_trials = {}
+    for event in events:
+        segment = event.get('segment')
+        if not segment:
+            continue
+        kind, sample = event['event'], event['sample']
+        trial = event.get('trial')
+        if kind == 'four_cue':
+            cues[segment] = sample
+        elif kind == 'condition_start':
+            starts[segment] = event
+        elif kind == 'condition_end':
+            ends[segment] = sample
+        elif kind == 'matrix':
+            onsets[segment, trial] = sample
+        elif kind == 'choice':
+            choices[segment, trial] = sample
+        elif event.get('status') == 'tech_error':
+            bad_trials[segment, trial] = 'audio_error'
+    locked = {event['sample'] for event in events if event.get('status') == 'locked_key' and event['sample'] is not None}
+    segments = {}
+    for segment, event in starts.items():
+        first, last = event['sample'], ends.get(segment, stop_sample)
+        if first is not None and last is not None and first < last:
+            last = min(last, len(data))
+            cue = cues.get(segment)
+            segments[segment] = dict(block=event['block'], condition=event['condition'], split=event['split'],
+                                     cond=event['cond'], segment=segment, start_sample=first, end_sample=last,
+                                     cue_sample=first if cue is None else min(first, cue), complete=int(segment in ends),
+                                     start_s=first / FS, end_s=last / FS)
+    write_csv(folder / 'segments.csv', four.SEGMENT_FIELDS,
+              ([row.get(field) for field in four.SEGMENT_FIELDS] for row in segments.values()))
+    window_samples = round(protocol.window * FS)
+    manifests, windows = [], {}
+    for planned in protocol.manifest():
+        segment, trial = planned['segment'], planned['trial']
+        observed = segments.get(segment)
+        start = stop = None
+        reason = 'not_recorded'
+        if observed:
+            default_start = observed['start_sample'] + round(planned['onset_s'] * FS)
+            task_trial = planned['cond'] in 'CD'
+            start = onsets.get((segment, trial)) if task_trial else default_start
+            if start is not None:
+                stop = start + window_samples
+                choice = choices.get((segment, trial))
+                limit = min(observed['end_sample'], choice) if choice is not None else observed['end_sample']
+                if task_trial and choice is None:
+                    reason = 'choice_not_recorded'
+                elif stop > limit:
+                    reason = 'incomplete_or_short_window'
+                elif stop > len(data):
+                    reason = 'incomplete_or_short_window'
+                elif (segment, trial) in bad_trials and task_trial:
+                    reason = bad_trials[segment, trial]
+                elif task_trial and any(start <= sample < stop for sample in locked):
+                    reason = 'locked_key'
+                elif np.any(data[start:stop, 8]):
+                    reason = 'marked_samples'
+                else:
+                    reason = ''
+                if stop <= len(data) and stop <= limit:
+                    windows.setdefault((segment, start, stop), planned['cond'])
+        manifests.append(dict(planned, start_sample=start, end_sample=stop, valid=int(not reason), reason=reason))
+    write_csv(folder / 'windows_manifest.csv', four.MANIFEST_FIELDS,
+              ([row.get(field) for field in four.MANIFEST_FIELDS] for row in manifests))
+    rows = []
+    if windows:
+        (folder / 'windows').mkdir()
+    for i, ((segment, start, stop), cond) in enumerate(windows.items(), 1):
+        observed = segments[segment]
+        block = observed['block']
+        name = f'windows/{i:04d}_block{block}_{cond}.csv'
+        section = data[start:stop]
+        write_csv(folder / name, SAMPLE_FIELDS[:11],
+                  ((*raw[:8], int(raw[8]), index, index / FS) for index, raw in enumerate(section, start)))
+        valid = section[section[:, 8] == 0, :8]
+        amplitude = np.ptp(valid, axis=0) if len(valid) else None
+        rows.append((name, block, observed['condition'], start, stop, start / FS, stop / FS,
+                     int(section[:, 8].sum()), None if amplitude is None else amplitude.max(),
+                     None if amplitude is None else amplitude.min()))
+    write_csv(folder / 'windows.csv', ('file', 'block', 'condition', 'start_sample', 'end_sample',
+              'start_s', 'end_s', 'bad_samples', 'max_peak_to_peak_uv', 'min_peak_to_peak_uv'), rows)
+    info.update(sampling_hz=FS, clock_sample=clock_sample, samples=len(data), segments=len(segments),
+                windows=len(windows), window_samples=window_samples,
+                timing='Planned main times and observed software presentation times are on the host clock. '
+                       'The manifest maps observed software presentation to EEG sample indices.')
     return len(segments), len(windows)
 
 
@@ -719,6 +873,8 @@ class StimulusScreen(QtWidgets.QDialog):
         self.video = QtWidgets.QLabel(alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
         self.video.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Ignored)
         self.pages.addWidget(self.video)
+        self.matrix = MatrixDisplay()
+        self.pages.addWidget(self.matrix)
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
 
     def render(self, title, size, hint):
@@ -736,14 +892,70 @@ class StimulusScreen(QtWidgets.QDialog):
                                           QtCore.Qt.TransformationMode.SmoothTransformation))
         self.video.repaint()
 
+    def render_matrix(self, item, show_choices, distance, stimulus):
+        self.matrix.item = item
+        self.matrix.choices = show_choices
+        self.matrix.stimulus = stimulus
+        # Qt reports the monitor's physical DPI in widget coordinates.
+        horizontal_dpi = self.screen().physicalDotsPerInchX()
+        self.matrix.radius = distance * 10 * math.tan(math.radians(2)) * horizontal_dpi / 25.4
+        self.pages.setCurrentWidget(self.matrix)
+        self.matrix.repaint()
+
     def keyPressEvent(self, event):
-        if not event.isAutoRepeat() and self.experiment.on_key(event.text().lower()):
+        if self.experiment.condition_protocol and event.key() != QtCore.Qt.Key.Key_Escape:
+            if not event.isAutoRepeat() and event.key() not in (
+                    QtCore.Qt.Key.Key_Shift, QtCore.Qt.Key.Key_Control, QtCore.Qt.Key.Key_Alt,
+                    QtCore.Qt.Key.Key_Meta, QtCore.Qt.Key.Key_NumLock, QtCore.Qt.Key.Key_CapsLock):
+                self.experiment.four_key(event)
+            event.accept()
+        elif not event.isAutoRepeat() and self.experiment.on_key(event.text().lower()):
             event.accept()
         else:
             super().keyPressEvent(event)
 
     def reject(self):
         self.experiment.abort()
+
+
+class MatrixDisplay(QtWidgets.QWidget):
+    item = None
+    choices = False
+    radius = 40
+    stimulus = ''
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        painter.fillRect(self.rect(), QtGui.QColor('#10151d'))
+        painter.setPen(QtGui.QColor('#f7f7f7'))
+        painter.setRenderHints(QtGui.QPainter.RenderHint.Antialiasing |
+                               QtGui.QPainter.RenderHint.TextAntialiasing)
+        cx, cy = self.width() / 2, self.height() / 2
+        radius = self.radius
+        if self.stimulus:
+            font = painter.font()
+            font.setPixelSize(max(12, round(radius * .48)))
+            painter.setFont(font)
+            painter.drawText(self.rect(), QtCore.Qt.AlignmentFlag.AlignCenter, self.stimulus)
+        else:
+            painter.setBrush(painter.pen().color())
+            painter.drawEllipse(QtCore.QPointF(cx, cy), 2.2, 2.2)
+        if self.item is not None:
+            font = painter.font()
+            font.setPixelSize(max(8, round(radius * .39)))
+            painter.setFont(font)
+            for index, value in enumerate(self.item.cells):
+                row, column = divmod(index, 2)
+                x, y = cx + (column * 2 - 1) * .45 * radius, cy + (row * 2 - 1) * .45 * radius
+                painter.drawText(QtCore.QRectF(x - .4 * radius, y - .3 * radius, .8 * radius, .6 * radius),
+                                 QtCore.Qt.AlignmentFlag.AlignCenter, str(value))
+            if self.choices:
+                font.setPixelSize(max(16, round(radius * .55)))
+                painter.setFont(font)
+                a, b = self.item.options
+                painter.drawText(QtCore.QRectF(0, cy + 1.25 * radius, self.width(), 1.3 * radius),
+                                 QtCore.Qt.AlignmentFlag.AlignHCenter, f'1.  {a}                 2.  {b}')
+        painter.end()
 
 
 class ExperimentDialog(QtWidgets.QDialog):
@@ -762,6 +974,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.state = 'idle'
         self.result = None
         self.mode_name = None
+        self.condition_protocol = None
         self.stage_timer = QtCore.QTimer(self, singleShot=True, timerType=QtCore.Qt.TimerType.PreciseTimer)
         self.stage_timer.timeout.connect(self.advance)
         self.completion_timer = QtCore.QTimer(self, singleShot=True, interval=550)
@@ -788,7 +1001,7 @@ class ExperimentDialog(QtWidgets.QDialog):
         form.setColumnStretch(1, 1)
         setup.addLayout(form)
         self.task_mode = QtWidgets.QComboBox()
-        self.task_mode.addItems(TASK_MODES)
+        self.task_mode.addItems((*TASK_MODES, *four.STANDALONE_MODES, four.PRESET))
         form.addWidget(QtWidgets.QLabel('Task source'), 0, 0)
         form.addWidget(self.task_mode, 0, 1)
         self.mode = QtWidgets.QComboBox()
@@ -841,6 +1054,11 @@ class ExperimentDialog(QtWidgets.QDialog):
         form.addWidget(self.response_mode, 10, 1)
         self.timing_box = self.timing_editor()
         setup.addWidget(self.timing_box)
+        self.four_box = self.four_editor()
+        self.four_camera = True
+        self.legacy_camera = False
+        self.in_four_form = False
+        setup.addWidget(self.four_box)
 
         self.video_form = QtWidgets.QGroupBox('Video files & timing')
         self.video_grid = QtWidgets.QGridLayout(self.video_form)
@@ -933,9 +1151,75 @@ class ExperimentDialog(QtWidgets.QDialog):
             grid.addWidget(field, row, 1 + col*2)
         return box
 
+    def four_editor(self):
+        box = QtWidgets.QGroupBox('Four-condition protocol')
+        layout = QtWidgets.QGridLayout(box)
+        self.four_trial = QtWidgets.QComboBox()
+        for seconds in (15, 20, 30):
+            self.four_trial.addItem(f'{seconds} s', seconds)
+        self.four_difficulty = QtWidgets.QComboBox()
+        self.four_difficulty.addItems(('Standard', 'Easier', 'Harder'))
+        self.four_participant = QtWidgets.QSpinBox()
+        self.four_participant.setRange(1, 99999)
+        self.four_distance = QtWidgets.QDoubleSpinBox()
+        self.four_distance.setRange(20, 200)
+        self.four_distance.setValue(60)
+        self.four_distance.setSuffix(' cm')
+        self.condition_duration = QtWidgets.QSpinBox()
+        self.condition_duration.setRange(2, 3600)
+        self.condition_duration.setValue(60)
+        self.condition_duration.setSuffix(' s')
+        self.matrix_trials = QtWidgets.QSpinBox()
+        self.matrix_trials.setRange(1, 60)
+        self.matrix_trials.setValue(4)
+        self.condition_fields = {}
+        for i, (label, field) in enumerate((
+                ('Matrix trial length', self.four_trial), ('Matrix difficulty', self.four_difficulty),
+                ('Participant number (X/Y assignment)', self.four_participant),
+                ('Viewing distance', self.four_distance),
+                ('Recording duration', self.condition_duration), ('Matrix trials', self.matrix_trials))):
+            signal = field.currentIndexChanged if isinstance(field, QtWidgets.QComboBox) else field.valueChanged
+            signal.connect(lambda _: self.preview_timer.start())
+            row, col = divmod(i, 2)
+            widget = QtWidgets.QLabel(label)
+            self.condition_fields[field] = (widget, field)
+            layout.addWidget(widget, row, 2 * col)
+            layout.addWidget(field, row, 2 * col + 1)
+        self.four_audio_folder = QtWidgets.QLineEdit(placeholderText='Built-in Korean voice')
+        audio_label = QtWidgets.QLabel('Answer WAV folder')
+        layout.addWidget(audio_label, 3, 0)
+        layout.addWidget(self.four_audio_folder, 3, 1, 1, 2)
+        choose = QtWidgets.QPushButton('Browse')
+        choose.clicked.connect(self.choose_answer_folder)
+        layout.addWidget(choose, 3, 3)
+        self.audio_fields = (audio_label, self.four_audio_folder, choose)
+        self.simulate_audio = QtWidgets.QCheckBox('Simulate audio in synthetic rehearsal')
+        layout.addWidget(self.simulate_audio, 4, 0, 1, 4)
+        return box
+
+    def choose_answer_folder(self):
+        path = QtWidgets.QFileDialog.getExistingDirectory(self, 'Choose answer WAV folder', self.four_audio_folder.text())
+        if path:
+            self.four_audio_folder.setText(path)
+
     def build_plan(self, seed):
         mode = self.task_mode.currentText()
         timing = ProtocolTiming(**{key: field.value() for key, (_, field) in self.timing_fields.items()})
+        if mode == four.PRESET:
+            protocol = four.make_protocol(seed, float(self.fields['chunk'].text()), self.four_trial.currentData(),
+                                          self.four_difficulty.currentText(), self.four_participant.value(),
+                                          self.four_distance.value())
+            stages = [*four_stages(protocol), *(stage for block in range(1, 9) for stage in four_stages(protocol, block))]
+            return ExperimentPlan(stages, tuple(four.LABELS.values()), 0, {}, timing, condition_protocol=protocol)
+        cond = four.STANDALONE_MODES.get(mode)
+        if cond:
+            protocol = four.make_condition_run(seed, cond, float(self.fields['chunk'].text()),
+                                               self.condition_duration.value(), self.four_trial.currentData(),
+                                               self.matrix_trials.value(), self.four_difficulty.currentText(),
+                                               self.four_distance.value())
+            stages = list(condition_stages(protocol, cond, protocol.duration, block=1, segment=1,
+                                           digits=protocol.digits, matrices=protocol.matrices))
+            return ExperimentPlan(stages, (four.LABELS[cond],), 0, {}, timing, condition_protocol=protocol)
         if mode in BUILTIN_LABELS:
             intro = float(self.fields['video'].text())
             if not 0 <= intro <= 3600:
@@ -952,7 +1236,9 @@ class ExperimentDialog(QtWidgets.QDialog):
         return ExperimentPlan(stages, labels, test_block, clips, timing)
 
     def read_seed(self, fallback):
-        text = self.seed.text().strip() if self.task_mode.currentText() in BUILTIN_LABELS else ''
+        selected = self.task_mode.currentText()
+        seeded = selected in BUILTIN_LABELS or selected == four.PRESET or four.STANDALONE_MODES.get(selected) in ('B', 'C', 'D')
+        text = self.seed.text().strip() if seeded else ''
         if not text:
             return fallback
         if not text.isascii() or not text.isdecimal() or len(text) > 10 or int(text) >= 2**32:
@@ -964,18 +1250,32 @@ class ExperimentDialog(QtWidgets.QDialog):
         try:
             plan = self.build_plan(self.read_seed(0))
             chunk = float(self.fields['chunk'].text())
-            if not 2 <= chunk <= 16:
+            if plan.condition_protocol is None and not 2 <= chunk <= 16:
                 raise ValueError('Use 2–16 s for EEG windows.')
         except (OSError, ValueError, csv.Error) as exc:
             self.preview_note.setText(str(exc))
             return
-        rows = preview_rows(plan.stages, plan.test_block)
+        rows = preview_rows(plan.stages, plan.test_block, condition_protocol=plan.condition_protocol)
         self.preview.setRowCount(len(rows))
         for row, (start, end, phase, condition) in enumerate(rows):
             for col, value in enumerate((f'{start:.2f}', f'{end:.2f}', phase, condition)):
                 self.preview.setItem(row, col, QtWidgets.QTableWidgetItem(value))
         task = self.task_mode.currentText()
-        if task in N_BACK_DEPTH:
+        p = plan.condition_protocol
+        if isinstance(p, four.ConditionRun):
+            if p.matrices:
+                detail = (f'{len(p.matrices)} × {p.trial_seconds} s · First {p.window:g} s locked, '
+                          f'then {p.trial_seconds - p.window - 2:g} s to respond.')
+            elif p.digits:
+                detail = f'{len(p.digits)} trials · Digit 0.5 s → cross 1.5 s · Respond with 0 or 1.'
+            else:
+                detail = 'Eyes-open fixation.'
+        elif p:
+            detail = (f'Main run 35:53 · 4 training and 4 evaluation blocks. '
+                      f'C/D: {p.trials} × {p.trial_seconds} s, first {p.window:g} s locked, '
+                      f'then {p.trial_seconds - p.window - 2:g} s to respond. '
+                      'Timeline shows one practice attempt. Failed practice is repeated once.')
+        elif task in N_BACK_DEPTH:
             detail = (f'Digit {plan.timing.digit:g} s → cross {plan.timing.fixation:g} s per trial. '
                       f'{self.response_mode.currentText()}.')
         elif task in ARITHMETIC:
@@ -983,9 +1283,10 @@ class ExperimentDialog(QtWidgets.QDialog):
         else:
             detail = ('Condition timing follows the selected CSV or the placeholder schedule. '
                       f'{self.response_mode.currentText()}.')
-        if task in BUILTIN_LABELS:
+        if task in BUILTIN_LABELS or p and four.STANDALONE_MODES.get(task) != 'A':
             detail += (f' Fixed seed {self.read_seed(0)}.' if self.seed.text().strip()
-                       else ' Example final order · a new seed is drawn at Start.')
+                       else ' A new seed is drawn at Start.')
+        if task in BUILTIN_LABELS:
             timing = plan.timing
             usable = min(min(timing.train_rest, timing.train_task) - sum(timing.trims(False)),
                          min(timing.test_rest, timing.test_task) - sum(timing.trims(True)))
@@ -1016,6 +1317,9 @@ class ExperimentDialog(QtWidgets.QDialog):
         camera_enabled = self.record_camera.isChecked()
         self.camera_index.setEnabled(camera_enabled)
         self.rehearsal_speed.setEnabled(not camera_enabled)
+        selected = self.task_mode.currentText()
+        self.simulate_audio.setVisible(mode == 'synthetic' and
+                                       (selected == four.PRESET or four.STANDALONE_MODES.get(selected) == 'D'))
         if self.state != 'idle' or self.result is not None:
             return
         hints = {
@@ -1030,12 +1334,35 @@ class ExperimentDialog(QtWidgets.QDialog):
 
     def update_video_form(self):
         selected = self.task_mode.currentText()
+        is_four = selected == four.PRESET
+        cond = four.STANDALONE_MODES.get(selected)
+        is_condition = is_four or cond is not None
+        if is_four != self.in_four_form:
+            if is_four:
+                self.legacy_camera = self.record_camera.isChecked()
+                self.record_camera.setChecked(self.four_camera)
+            else:
+                self.four_camera = self.record_camera.isChecked()
+                self.record_camera.setChecked(self.legacy_camera)
+            self.in_four_form = is_four
         native = selected in BUILTIN_LABELS
         self.fields['video'].setEnabled(native)
-        self.seed_label.setVisible(native)
-        self.seed.setVisible(native)
-        self.response_label.setVisible(selected not in ARITHMETIC)
-        self.response_mode.setVisible(selected not in ARITHMETIC)
+        seeded = native or is_four or cond in ('B', 'C', 'D')
+        self.seed_label.setVisible(seeded)
+        self.seed.setVisible(seeded)
+        self.response_label.setVisible(not is_condition and selected not in ARITHMETIC)
+        self.response_mode.setVisible(not is_condition and selected not in ARITHMETIC)
+        self.four_box.setTitle(selected if cond else 'Four-condition protocol')
+        self.four_box.setVisible(is_condition)
+        matrix = cond in ('C', 'D')
+        for field, show in ((self.four_trial, is_four or matrix), (self.four_difficulty, is_four or matrix),
+                            (self.four_participant, is_four), (self.four_distance, is_condition),
+                            (self.condition_duration, cond in ('A', 'B')), (self.matrix_trials, matrix)):
+            for widget in self.condition_fields[field]:
+                widget.setVisible(show)
+        for widget in self.audio_fields:
+            widget.setVisible(is_four or cond == 'D')
+        self.update_source()
         self.timing_box.setVisible(native or selected == BLOCK_VIDEOS)
         for name, (label, field) in self.timing_fields.items():
             if name in ('digit', 'fixation'):
@@ -1046,7 +1373,7 @@ class ExperimentDialog(QtWidgets.QDialog):
                 show = native or name == 'block_break' and selected == BLOCK_VIDEOS
             label.setVisible(show)
             field.setVisible(show)
-        self.video_form.setVisible(not native)
+        self.video_form.setVisible(not native and not is_condition)
         self.preview_timer.start()
         custom = selected == CUSTOM
         self.video_form.setTitle('Task schedule' if custom else 'Video files & timing')
@@ -1091,27 +1418,53 @@ class ExperimentDialog(QtWidgets.QDialog):
         task = self.task_mode.currentText()
         mode = self.mode.currentData()
         camera_enabled = self.record_camera.isChecked()
+        player = None
         try:
             seed = self.read_seed(random.SystemRandom().randrange(2**32))
             chunk = float(values['chunk'])
-            if not 2 <= chunk <= 16:
+            if task != four.PRESET and task not in four.STANDALONE_MODES and not 2 <= chunk <= 16:
                 raise ValueError('Use 2–16 s for EEG windows.')
             if not values['folder']:
                 raise ValueError('Select an output folder.')
             stream, shared_factory = self.live_source() if mode == 'lsl' else (None, None)
             plan = self.build_plan(seed)
+            rate = self.rehearsal_speed.currentData() if mode == 'synthetic' and not any(plan.clips.values()) and not camera_enabled else 1
+            protocol = plan.condition_protocol
+            bank, audio_folder = {}, None
+            if isinstance(protocol, four.Protocol) or isinstance(protocol, four.ConditionRun) and protocol.cond == 'D':
+                from .answer_audio import AnswerPlayer, answer_bank
+
+                audio_folder = self.four_audio_folder.text().strip()
+                audio_folder = Path(audio_folder).expanduser() if audio_folder else None
+                if isinstance(protocol, four.ConditionRun):
+                    answers = [item.det for item in protocol.matrices]
+                else:
+                    answers = [item.det for (_, cond), items in protocol.matrices.items() if cond == 'D' for item in items]
+                bank = answer_bank(answers, audio_folder, protocol.trial_seconds - protocol.window - 2)
+                if mode != 'synthetic' or rate == 1 and not self.simulate_audio.isChecked():
+                    player = AnswerPlayer(bank, self)
             from .session_video import SessionVideo
             base = Path(values['folder']).expanduser()
             base.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime('EEG_%Y%m%d_%H%M%S_')
             folder = Path(tempfile.mkdtemp(prefix=stamp, dir=base))
+            if protocol:
+                manifest_path = folder / 'windows_manifest.csv'
+                rows = tuple(protocol.manifest())
+                write_csv(manifest_path, four.MANIFEST_FIELDS,
+                          ([row.get(field) for field in four.MANIFEST_FIELDS] for row in rows))
             journal = (folder / 'events.csv').open('w', newline='', encoding='utf-8')
         except (OSError, TypeError, AttributeError, ValueError, ImportError, csv.Error) as exc:
+            if player is not None:
+                player.close()
+                player.deleteLater()
             QtWidgets.QMessageBox.critical(self, 'Experiment settings', str(exc))
             return
 
         self.folder, self.journal = folder, journal
-        self.event_writer = csv.DictWriter(journal, fieldnames=EVENT_FIELDS)
+        self.event_fields = (*EVENT_FIELDS, *four.EVENT_FIELDS) if protocol else EVENT_FIELDS
+        # Keep the existing key/RT fields at their original positions.
+        self.event_writer = csv.DictWriter(journal, fieldnames=self.event_fields)
         self.event_writer.writeheader()
         self.journal.flush()
         self.mode_name = mode
@@ -1119,9 +1472,12 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.clips = plan.clips
         self.has_video = any(plan.clips.values())
         self.task = task
-        response_mode = 'mental' if task in ARITHMETIC else self.response_mode.currentData()
-        self.collect_responses = response_mode != 'mental'
-        self.rate = self.rehearsal_speed.currentData() if mode == 'synthetic' and not self.has_video and not camera_enabled else 1
+        if isinstance(protocol, four.ConditionRun) and protocol.cond == 'A':
+            response_mode = 'none'
+        else:
+            response_mode = 'numeric' if protocol else 'mental' if task in ARITHMETIC else self.response_mode.currentData()
+        self.collect_responses = response_mode not in ('mental', 'none')
+        self.rate = rate
         self.perf_origin = time.perf_counter()
         self.unix_origin = time.time()
         self.clock_origin = None
@@ -1133,6 +1489,8 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.result = None
         self.window_samples = round(chunk * FS)
         self.stages = iter(plan.stages)
+        self.condition_protocol = protocol
+        self.answer_player = player
         self.expected_segments = sum(stage.starts_condition for stage in plan.stages)
         self.info = {'subject': values['subject'], 'mode': self.mode_name, 'seed': seed,
                      'serial': values['serial'], 'intro_placeholder_s': plan.intro, 'speed': self.rate,
@@ -1140,13 +1498,40 @@ class ExperimentDialog(QtWidgets.QDialog):
                      'conditions': list(plan.labels), 'test_block': plan.test_block,
                      'protocol_timing': asdict(plan.timing), 'lsl_stream': stream,
                      'clips': {clip: path.name if path else None for clip, path in plan.clips.items()}}
+        if protocol:
+            self.answer_bank = bank
+            self.audio_cues = {}
+            self.behavior = []
+            self.info.update(schema_version=1, L=protocol.window, T=protocol.trial_seconds,
+                             viewing_distance_cm=protocol.viewing_distance, difficulty=protocol.difficulty,
+                             camera=camera_enabled)
+            if isinstance(protocol, four.ConditionRun):
+                self.info.update(preset='standalone_condition', cond=protocol.cond, duration_s=protocol.duration)
+            else:
+                self.info.update(preset='four_condition', block_orders=protocol.orders, item_set_C=protocol.c_set,
+                                 item_set_D=protocol.d_set, plan_sha256=protocol.fingerprint(),
+                                 participant_number=self.four_participant.value(), labels=four.LABELS,
+                                 test_blocks=list(four.TEST_BLOCKS))
+            if bank:
+                from .answer_audio import RATE, answer_name
+
+                self.info.update(simulated_audio=player is None, audio_source='user WAV' if audio_folder else 'built-in Korean',
+                                 audio_durations_s={answer_name(value): len(clip) / RATE for value, clip in bank.items()},
+                                 audio_timing='estimated from the audio output stream clock; simulated in silent rehearsal')
+            del self.info['test_block']
+            del self.info['protocol_timing']
         factories = {'synthetic': lambda: SyntheticSource(self.now), 'unicorn': lambda: UnicornSource(values['serial']),
                      'lsl': shared_factory}
         factory = factories[self.mode_name]
         self.capture = Capture(folder / 'eeg.csv', factory)
         self.session_video = SessionVideo(folder, self.camera_index.value() if camera_enabled else None, self.now)
         self.state = 'connecting'
-        self.status.setText('Waiting for EEG and camera…' if camera_enabled else 'Waiting for EEG samples…')
+        devices = ['EEG samples']
+        if camera_enabled:
+            devices.append('camera')
+        if player is not None:
+            devices.append('speaker')
+        self.status.setText(f'Waiting for {", ".join(devices)}…')
         self.start_button.setEnabled(False)
         self.settings.setEnabled(False)
         self.analysis_button.setEnabled(False)
@@ -1170,16 +1555,25 @@ class ExperimentDialog(QtWidgets.QDialog):
         return self.unix_origin + (time.perf_counter() - self.perf_origin) * self.rate
 
     def wait_ready(self):
+        if self.state == 'running':
+            if self.capture.done.is_set():
+                self.finish(False, self.capture.failure or 'The EEG stream stopped.')
+            return
         video = self.session_video
+        audio = self.answer_player
         if video.camera_index is not None and video.camera_done.is_set():
             self.finish(False, video.camera_error or 'The camera stopped before the experiment began.')
         elif self.capture.done.is_set():
             self.finish(False, self.capture.failure or 'The EEG stream stopped.')
-        elif self.capture.ready.is_set() and video.ready.is_set():
-            self.ready_timer.stop()
+        elif audio is not None and audio.failed:
+            self.finish(False, 'The default speaker stopped before the experiment began.')
+        elif self.capture.ready.is_set() and video.ready.is_set() and (audio is None or audio.ready):
+            if not isinstance(self.condition_protocol, four.ConditionRun):
+                self.ready_timer.stop()
             self.show_screen()
         elif time.perf_counter() > self.ready_deadline:
-            waiting_for = 'the participant camera' if self.capture.ready.is_set() else 'valid EEG samples'
+            waiting_for = ('valid EEG samples' if not self.capture.ready.is_set() else
+                           'the participant camera' if not video.ready.is_set() else 'the speaker')
             self.finish(False, f'Timed out while waiting for {waiting_for}.')
 
     def show_screen(self):
@@ -1210,12 +1604,23 @@ class ExperimentDialog(QtWidgets.QDialog):
                 path = self.clips[stage.clip]
                 row['video_file'] = path.name if path else 'placeholder'
                 row['video_time_s'] = self.player.position() if self.player else max(0.0, when - self.clip_started)
+            if self.condition_protocol:
+                split = 'recording' if isinstance(self.condition_protocol, four.ConditionRun) else four.split_for(stage.block)
+                row.update(split=split, cond=stage.cond or None, attempt=stage.attempt,
+                           segment=stage.segment or None)
+                if stage.matrix:
+                    item = stage.matrix
+                    row.update(zip(('a', 'b', 'c', 'd'), item.cells))
+                    row.update(problem_id=item.id, item_set=item.item_set, det=item.det,
+                               opt1=item.options[0], opt2=item.options[1], correct_key=item.correct_key)
+                elif stage.target is not None:
+                    row['correct_key'] = int(stage.target)
         if pulse:
             self.marker_code += 1
             row['marker'] = self.marker_code
             self.capture.markers.put(self.marker_code)
         self.events.append(row)
-        self.event_writer.writerow({key: row.get(key) for key in EVENT_FIELDS})
+        self.event_writer.writerow({key: row.get(key) for key in self.event_fields})
         self.journal.flush()
 
     def advance(self):
@@ -1238,7 +1643,9 @@ class ExperimentDialog(QtWidgets.QDialog):
         if previous is not None:
             digit_ended = previous.kind == 'digit' and (stage is None or stage.kind != 'fixation')
             n_back_ended = previous.target is not None and (digit_ended or previous.kind in ('fixation', 'video'))
-            if self.collect_responses and n_back_ended and not self.answered:
+            if self.condition_protocol:
+                self.close_four_stage(previous, when)
+            elif self.collect_responses and n_back_ended and not self.answered:
                 self.record('no_response', previous, when=when)
             if previous.ends_condition:
                 self.record('condition_end', previous, when=when, planned=self.offset, pulse=True)
@@ -1303,6 +1710,9 @@ class ExperimentDialog(QtWidgets.QDialog):
 
     def activate_stage(self, stage):
         self.current = stage
+        if self.condition_protocol and stage is not None:
+            self.activate_four_stage(stage)
+            return
         if stage is None:
             self.render('Experiment complete', 54)
         elif stage.kind in ('rest', 'fixation', 'task_pause'):
@@ -1361,6 +1771,137 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.screen.render(title, size, hint)
         presented = self.now()
         self.session_video.submit_task(self.screen.grab().toImage(), presented)
+        return presented
+
+    def four_display(self, stimulus='', matrix=None, *, choices=False):
+        self.screen.render_matrix(matrix, choices, self.condition_protocol.viewing_distance, stimulus)
+        presented = self.now()
+        self.session_video.submit_task(self.screen.grab().toImage(), presented)
+        return presented
+
+    def activate_four_stage(self, stage):
+        kind = stage.kind
+        if kind == 'four_cue':
+            when = self.render(f'{stage.cond} · {stage.condition}\n\n{four.INSTRUCTIONS[stage.cond]}', 36)
+            if stage.segment == 1:
+                self.info.update(main_planned_s=self.offset, main_host_unix_s=when)
+        elif kind == 'transition':
+            when = self.render('Take a short break', 52)
+        elif kind == 'practice_check':
+            passed = four.practice_passed(self.events, stage.attempt)
+            if not passed and stage.attempt == 1:
+                feedback = '연습 기준에 미달했습니다. 잠시 후 새 문제로 다시 연습합니다.'
+                self.stages = chain(four_stages(self.condition_protocol, attempt=2), self.stages)
+            else:
+                feedback = ('연습 기준을 통과했습니다. 곧 본 실험을 시작합니다.' if passed else
+                            '연습 기준에 미달했습니다. 계속하면 기록에 표시됩니다. 중단하려면 Esc를 누르세요.')
+                self.info['practice_passed'] = passed
+            when = self.render(feedback, 36)
+            self.record('practice_result', stage, when=when, correct=int(passed))
+        elif kind in ('matrix', 'choice'):
+            when = self.four_display(matrix=stage.matrix, choices=kind == 'choice')
+        elif kind == 'digit':
+            when = self.four_display(str(stage.number))
+        elif kind == 'matrix_fixation' and self.answered:
+            when = self.now()
+        else:
+            when = self.four_display('+')
+        if kind in ('digit', 'choice'):
+            self.stimulus_onset, self.answered = when, False
+        self.four_deadline = self.clock_origin + self.offset + stage.duration
+        if kind == 'matrix':
+            # Leave one sample of margin for host-to-EEG rounding. The next trial stays on schedule.
+            self.four_deadline = max(self.four_deadline, when + stage.duration + 1 / FS)
+        if isinstance(self.condition_protocol, four.ConditionRun) and stage.cond in ('A', 'B'):
+            if stage.starts_condition:
+                self.standalone_started = when
+            if stage.ends_condition:
+                # Retain the full requested duration from the observed onset.
+                end = self.standalone_started + self.condition_protocol.duration + 1 / FS
+                self.four_deadline = max(self.four_deadline, end)
+        if stage.starts_condition:
+            self.record('condition_start', stage, when=when, planned=self.offset, pulse=True)
+        if kind != 'matrix_fixation' or not self.answered:
+            self.record(kind, stage, when=when, planned=self.offset, pulse=kind in ('matrix', 'digit'))
+        if kind == 'choice' and stage.cond == 'D':
+            self.play_answer(stage)
+        self.offset += stage.duration
+        self.stage_timer.start(max(0, math.ceil((self.four_deadline - self.now()) / self.rate * 1000)))
+
+    def close_four_stage(self, stage, when):
+        if stage.kind == 'fixation' and stage.target is not None and not self.answered:
+            self.record('no_response', stage, when=when, status='no_response')
+        elif stage.kind == 'choice':
+            cue = self.audio_cues.get(stage)
+            if cue is not None and not cue.get('error') and (
+                    'start' not in cue or self.answer_player is not None and 'end' not in cue):
+                self.answer_state(stage, 'error')
+                self.answer_player.stop()
+            if not self.answered and not (cue and cue.get('error')):
+                self.record('no_response', stage, when=when, status='no_response')
+
+    def four_key(self, event):
+        stage = self.current
+        if self.state != 'running' or stage is None:
+            return
+        keys = {QtCore.Qt.Key.Key_0: 0, QtCore.Qt.Key.Key_1: 1, QtCore.Qt.Key.Key_2: 2}
+        if event.modifiers() & QtCore.Qt.KeyboardModifier.KeypadModifier:
+            keys.update({QtCore.Qt.Key.Key_Insert: 0, QtCore.Qt.Key.Key_End: 1, QtCore.Qt.Key.Key_Down: 2})
+        key = keys.get(event.key())
+        logged = key if key is not None else (event.text() or QtGui.QKeySequence(event.key()).toString())
+        when = self.now()
+        n_back = stage.kind in ('digit', 'fixation') and stage.cond == 'B'
+        eligible = (n_back and key in (0, 1) and stage.target is not None or
+                    stage.kind == 'choice' and key in (1, 2))
+        # In B, the claim window spans the digit and the following cross.
+        deadline = self.four_deadline + (1.5 if stage.kind == 'digit' else 0)
+        if eligible and not self.answered and when < deadline:
+            expected = int(stage.target) if n_back else stage.matrix.correct_key
+            correct = key == expected
+            cue = self.audio_cues.get(stage)
+            early = bool(cue is not None and not cue.get('error') and
+                         when < cue.get('end', cue.get('start', when) + cue['duration']))
+            self.record('response', stage, when=when, key=key, correct=int(correct),
+                        status='correct' if correct else 'wrong',
+                        rt_ms=round((when - self.stimulus_onset) * 1000, 3), early_audio=int(early))
+            self.answered = True
+            if stage.kind == 'choice':
+                fixation = self.four_display('+')
+                self.record('matrix_fixation', stage, when=fixation)
+        else:
+            locked = stage.kind in ('matrix', 'matrix_fixation') or stage.kind == 'choice' and (
+                self.answered or when >= deadline)
+            status = 'locked_key' if stage.kind == 'matrix' or locked and key in (1, 2) else 'stray_key'
+            self.record(status, stage, when=when, status=status, key=logged)
+
+    def play_answer(self, stage):
+        from .answer_audio import RATE, answer_name
+
+        value = stage.matrix.det
+        when = self.now()
+        self.audio_cues[stage] = {'duration': len(self.answer_bank[value]) / RATE, 'command': when}
+        self.record('audio_command', stage, when=when, audio_cmd_s=when, audio_file=answer_name(value),
+                    audio_dur_s=self.audio_cues[stage]['duration'])
+        if self.answer_player is not None:
+            self.answer_player.play(value, lambda state, lag: self.answer_state(stage, state, lag))
+        else:
+            self.answer_state(stage, 'start')
+
+    def answer_state(self, stage, state, lag=0):
+        from .answer_audio import answer_name
+
+        cue = self.audio_cues[stage]
+        when = max(cue['command'], self.now() - lag)
+        if state == 'error':
+            if cue.get('error'):
+                return
+            cue['error'] = True
+            cue['end'] = when
+            self.record('audio_error', stage, when=when, status='tech_error', audio_file=answer_name(stage.matrix.det))
+        elif state not in cue:
+            cue[state] = when
+            self.record(f'audio_{state}', stage, when=when, audio_file=answer_name(stage.matrix.det),
+                        audio_cmd_s=cue['command'], audio_start_s=cue.get('start'), audio_dur_s=cue['duration'])
 
     def task_hint(self, stage):
         if stage.kind not in ('digit', 'fixation'):
@@ -1396,6 +1937,9 @@ class ExperimentDialog(QtWidgets.QDialog):
             return
         self.state = 'saving'
         ended = self.now()
+        if self.condition_protocol and self.answer_player is not None:
+            self.answer_player.close()
+            self.answer_player.deleteLater()
         self.session_video.finish(ended)
         self.ready_timer.stop()
         self.stage_timer.stop()
@@ -1416,34 +1960,66 @@ class ExperimentDialog(QtWidgets.QDialog):
             success = complete and not self.capture.failure
             error = self.capture.failure or reason
             windows = None
-            trials = [event for event in self.events if event['event'] in ('digit', 'problem', 'video_digit')]
+            trials = [event for event in self.events if event['event'] in ('digit', 'problem', 'video_digit', 'matrix')]
             main_trials = sum(bool(event['block']) for event in trials)
             self.info.update(complete=success, reason=error, samples=self.capture.count,
                              task_trials=main_trials, practice_trials=len(trials) - main_trials)
             try:
                 segments, windows = export_session(self.folder, self.capture, self.events,
-                                                    self.clock_origin, self.window_samples, self.info, ended=ended)
+                                                    self.clock_origin, self.window_samples, self.info, ended=ended,
+                                                    condition_protocol=self.condition_protocol)
                 if success and segments != self.expected_segments:
                     success = False
                     error = 'Some intervals did not have enough EEG samples.'
             except Exception as exc:
                 success, error = False, str(exc)
+            if self.condition_protocol:
+                try:
+                    self.behavior = list(four.summarize_behavior(self.events, self.condition_protocol))
+                    write_csv(self.folder / 'behavior_summary.csv', four.BEHAVIOR_FIELDS,
+                              ([row.get(field) for field in four.BEHAVIOR_FIELDS] for row in self.behavior))
+                except Exception as exc:
+                    success, error = False, str(exc)
+                self.info.update(complete=success, reason=error, clock_origin_host_unix_s=self.clock_origin,
+                                 end_host_unix_s=ended)
+                try:
+                    write_session_info(self.folder, self.info)
+                except OSError as exc:
+                    success, error = False, str(exc)
             try:
                 video = self.session_video.export(self.capture.parts, self.events, self.clock_origin,
                                                   ended, UNICORN_CHANNELS,
                                                   eeg_start_sample=self.review_start_sample, sample_rate=FS)
             except Exception as exc:
                 video = {'review': None, 'warnings': [f'Video export failed. {exc}']}
+            if self.condition_protocol:
+                self.export_answer_audio(ended, video)
             self.info.update(complete=success, reason=error, video=video)
             try:
-                (self.folder / 'session.json').write_text(json.dumps(self.info, ensure_ascii=False, indent=2),
-                                                         encoding='utf-8')
+                write_session_info(self.folder, self.info)
             except OSError as exc:
                 success, error = False, str(exc)
             self.saved.put((success, error, windows, video))
 
         threading.Thread(target=finalize, daemon=True).start()
         self.save_timer.start()
+
+    def export_answer_audio(self, ended, video):
+        if not self.audio_cues:
+            return
+        from .answer_audio import add_review_audio, export_audio
+
+        clips = [(cue['start'], min(cue.get('end', ended), ended), stage.matrix.det)
+                 for stage, cue in self.audio_cues.items() if 'start' in cue]
+        try:
+            track = export_audio(self.folder, clips, self.clock_origin, ended, self.answer_bank)
+            if track is not None:
+                video['task_audio'] = track.name
+                if video['review']:
+                    add_review_audio(self.folder / video['review'], track)
+                    video['review_audio'] = True
+        except Exception as exc:
+            video['warnings'].append(f'Could not export the answer audio: {exc}')
 
     def check_save(self):
         try:
@@ -1466,6 +2042,17 @@ class ExperimentDialog(QtWidgets.QDialog):
             trials += f' + {self.info["practice_trials"]} practice'
         window_count = f'{windows} EEG windows' if windows is not None else 'EEG window export failed'
         summary += f'\n{trials} · {window_count} · {self.capture.count} EEG samples'
+        if self.condition_protocol and self.behavior:
+            for split in ('recording', 'train', 'test'):
+                results = []
+                for row in self.behavior:
+                    if row['split'] != split or row['accuracy'] is None:
+                        continue
+                    meets = row['meets_85_percent']
+                    status = ' (below 85%)' if meets is False else ''
+                    results.append(f'{row["cond"]} {row["correct"]}/{row["normal"]} ({row["accuracy"]:.0%}){status}')
+                if results:
+                    summary += f'\n{split.title()} behavior · ' + ' · '.join(results)
         if video:
             if video['review']:
                 summary += '\nSaved review.mp4'

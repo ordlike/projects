@@ -18,6 +18,7 @@ DEPENDENCIES = (
     'numpy==1.26.4', 'scipy==1.13.1', 'scikit-learn==1.4.2', 'matplotlib==3.8.4',
     'brainflow==5.24.0', 'pylsl==1.18.2', 'ffpyplayer==4.5.4', 'pyinstaller==6.22.3',
     'PySide6-Essentials==6.10.2', 'pyqtgraph==0.13.7', 'opencv-python-headless==4.11.0.86',
+    'PySide6-Addons==6.10.2', 'imageio-ffmpeg==0.6.0',
 )
 
 
@@ -46,6 +47,7 @@ def main():
         '--copy-metadata', 'pylsl', '--collect-binaries', 'pylsl',
         '--copy-metadata', 'PySide6-Essentials', '--copy-metadata', 'shiboken6',
         '--copy-metadata', 'pyqtgraph',
+        '--copy-metadata', 'PySide6-Addons', '--collect-data', 'imageio_ffmpeg',
         '--collect-submodules', 'ffpyplayer',
     ]
 
@@ -58,6 +60,7 @@ def main():
     for name in ('BoardController.dll', 'Unicorn.dll'):
         bundle('--add-binary', board_lib / name, 'brainflow/lib')
     bundle('--add-data', ROOT / 'licenses' / 'Unicorn.txt', 'licenses')
+    bundle('--add-data', ROOT / 'assets' / 'voice_ko.npz', 'eeg_lab/assets')
 
     for location in map(Path, ffpyplayer.dep_bins):
         folder = location.parent.name

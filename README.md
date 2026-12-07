@@ -31,6 +31,8 @@ py -3.12 -m venv .venv
 
 ## 실험과 디코딩
 
+**Run experiment → Reset defaults**를 누르면 현재 과제의 EEG 창 길이, 타이밍, 난이도, 응답, 리허설 및 카메라 녹화 설정이 기본값으로 돌아가고 타임라인이 갱신됩니다. 과제 선택, 참가자 정보, 연결 장치, 저장 위치와 선택한 영상·CSV·음성 파일은 유지됩니다.
+
 ### 헤드셋 연결과 연속 측정
 
 1. Unicorn Suite에서 **DevTools → Unicorn LSL**을 엽니다. 헤드셋을 선택하고 **Open**을 누른 뒤 **send all signals in one stream**을 선택하고 **Start**를 눌러 17채널, 250 Hz 스트림을 송출합니다. Streamname을 비워두면 이름은 `Unicorn`입니다. [Unicorn LSL 매뉴얼](https://github.com/unicorn-bi/Unicorn-Network-Interfaces-Hybrid-Black/blob/main/LSL/unicorn-lsl-interface.md)
@@ -54,7 +56,7 @@ py -3.12 -m venv .venv
 
 1. **Run experiment → Task source → Four-condition (A/B/C/D)**를 선택합니다. A는 휴식, B는 숫자 2-back, C는 행렬식 암산, D는 같은 형식의 행렬을 보며 음성 정답을 기다리는 과제입니다. B는 같으면 `1`, 다르면 `0`을 누릅니다. C와 D는 선지가 나온 뒤 `1` 또는 `2`를 누릅니다.
 2. **EEG window length**(기본 4초), **Matrix trial length**(기본 15초), **Viewing distance**, **Random seed**를 확인합니다. **Participant number**가 홀수면 문제 세트 X를 C에, Y를 D에 배정하며 짝수면 배정이 반대입니다. **Matrix difficulty**는 파일럿에서 결정해 본 실험에서 동일하게 사용합니다. 카메라는 기본으로 켜져 있고 앱은 EEG, 카메라, 음성 출력 준비가 끝난 뒤 전체 화면을 엽니다.
-3. 정답은 기본으로 내장된 한국어 합성 음성이 읽습니다. eSpeak NG에서 생성한 한국어 숫자 음절을 이어 붙입니다. 원하는 녹음으로 바꾸려면 **Answer WAV folder**에 `det_+367.wav`, `det_-367.wav` 형식의 16-bit PCM WAV를 넣습니다. 앱은 예정된 시행에 필요한 파일을 시작 전에 확인합니다. 장비 없이 화면과 코드만 점검하려면 **Synthetic rehearsal**에서 카메라를 끄고 **Simulate audio in synthetic rehearsal**을 선택하세요.
+3. D의 기본 **Answer cue**는 **Option number (one / two)**입니다. 선지가 나타나면 음성이 1번 또는 2번을 알려줍니다. **Answer value (Korean)**를 선택하면 한국어로 행렬식 값을 읽습니다. **Answer WAV folder**로 음성을 바꾸려면 16-bit PCM WAV를 선택한 방식에 맞게 준비합니다. 선지 번호는 `option_1.wav`, `option_2.wav`를 사용하고, 행렬식 값은 `det_+367.wav`, `det_-367.wav`처럼 저장합니다. 앱은 필요한 파일을 시작 전에 확인합니다. 헤드셋 없이 점검하려면 **Synthetic rehearsal**을 선택하고 사용 가능한 스피커나 이어폰을 기본 오디오 출력으로 지정하세요.
 4. 연습 뒤 본 실험은 35분 53초입니다. 각 Block은 60초 조건 네 개를 포함하며, Block 1–4로 학습하고 5–8에서 평가합니다. 연습 기준 미달 시 새 문제로 한 번 더 연습합니다. 두 번째도 미달하면 기록에 표시되며, 화면 안내에 따라 `Esc`로 중단할 수 있습니다.
 5. **Analyze session**에서 **C–D**, **A–B**, **A–C**를 선택합니다. C–D는 선지와 음성 전에 해당하는 창을 비교합니다. 창 길이는 실험에서 정해지고, 나머지 설정은 학습용 교차검증을 확인하면서 조정할 수 있습니다. 처음 **Run final evaluation**을 누르면 세션 설정이 확정됩니다. 각 평가 조건 구간에 최소 한 창이 있어야 하고, 가능한 24가지 전체 조건 순서 배정을 비교하는 검정에는 평가 구간 16개 모두에 유효 창이 있어야 합니다. 이 p값은 네 조건에 효과가 없다는 전체 귀무가설에 대한 값입니다.
 
@@ -62,9 +64,11 @@ py -3.12 -m venv .venv
 
 4조건 분석에서는 분석 창 이전과 현재의 EEG만 사용하는 인과 필터를 적용합니다. 화면 시각은 앱의 제시 기록을, 음성 시각은 출력 스트림의 추정값을 사용합니다. 본 실험 전 실제 화면과 스피커에서 제시 지연과 음성 가청성을 확인하세요.
 
+D가 포함된 합성 리허설은 1배속으로 진행하고, 선지가 나타날 때 기본 오디오 출력으로 정답을 읽습니다. **Visualize answer**를 켜면 읽은 번호 또는 값이 화면에 함께 표시됩니다. 앱은 오디오 출력이 준비된 뒤 시작합니다. 내장 영어 음성은 Piper의 미국 영어 모델로 두 단어를 각각 합성해 넣었습니다. [Piper 음성 모델](https://huggingface.co/rhasspy/piper-voices/tree/217ddc7/en/en_US/ljspeech/medium)
+
 ### 한 조건만 측정하기
 
-**Run experiment → Task source**에서 **A · Rest**, **B · 2-back**, **C · Determinant**, **D · Listen and select**를 각각 선택할 수 있습니다. A와 B는 **Recording duration**을, C와 D는 **Matrix trial length**와 **Matrix trials**를 사용합니다. 기본값은 조건당 60초이며 시작 안내 화면 4초가 추가됩니다. B는 `0/1`, C와 D는 선지가 나타난 뒤 `1/2`로 응답합니다. D의 정답 음성은 내장 한국어 음성 또는 지정한 WAV 파일을 사용합니다.
+**Run experiment → Task source**에서 **A · Rest**, **B · 2-back**, **C · Determinant**, **D · Listen and select**를 각각 선택할 수 있습니다. A와 B는 **Recording duration**을, C와 D는 **Matrix trial length**와 **Matrix trials**를 사용합니다. 기본값은 조건당 60초이며 시작 안내 화면 4초가 추가됩니다. B는 `0/1`, C와 D는 선지가 나타난 뒤 `1/2`로 응답합니다. D는 위와 같은 **Answer cue**를 사용합니다.
 
 단독 세션도 EEG, 이벤트, 창 목록과 `review.mp4`를 저장합니다. B·C·D는 응답 요약도 저장합니다. **Analyze session**에서 전체 파형과 PSD를 볼 수 있습니다. 비교 결과가 필요할 때는 **Four-condition (A/B/C/D)** 또는 **B · Interactive 2-back with Rest**를 선택합니다.
 
@@ -102,7 +106,7 @@ py -3.12 -m venv .venv
 - 앱에서 직접 제시하는 과제는 **Protocol timing**에서 준비·연습·블록 사이 휴식, 학습 블록 수와 평가 조건 쌍 수, 조건별 길이와 EEG 앞뒤 제외 시간, 숫자·십자 또는 곱셈 문제의 표시 시간을 조정할 수 있습니다. **Timeline preview**에서 구간별 시작·종료 시각과 화면 내용을 확인합니다.
 - **Random seed**에 `0`부터 `4294967295`까지의 정수를 입력하면 같은 과제와 설정으로 숫자·문제 및 평가 순서를 다시 생성할 수 있습니다. 비워두면 시작할 때 뽑은 seed를 `session.json`에 저장합니다. Seed가 비어 있을 때 미리보기는 평가 순서의 예시를 보여줍니다.
 - **Direct Unicorn**을 선택하면 실험 창에서 장비에 직접 연결할 수 있습니다.
-- 헤드셋 없이 진행해 보려면 **Synthetic rehearsal**을 선택하세요. **Rehearsal speed**의 기본값은 실제 실험과 같은 **1×**이며, 영상 파일 없이 빠르게 점검할 때는 **2×**, **5×**, **10×**를 선택할 수 있습니다. 영상 파일은 1×로 재생됩니다.
+- 헤드셋 없이 진행해 보려면 **Synthetic rehearsal**을 선택하세요. **Rehearsal speed**의 기본값은 **1×**이며, 빠르게 점검할 때는 **2×**, **5×**, **10×**를 선택할 수 있습니다. D 음성이나 영상 파일을 재생하는 리허설은 1×로 진행합니다.
 - **Custom task → Save timeline template**로 만든 CSV에서 `condition`, `cue`, `start_s`, `end_s`를 편집하세요. 서로 다른 조건 두 개, 학습 블록 두 개 이상, 평가 블록 한 개를 지정할 수 있습니다. `split`으로 `train`과 `test`를 지정하고, 필요하면 `trim_start_s`, `trim_end_s`를 조정하세요.
 
 ## Live EEG에서 수동 기록

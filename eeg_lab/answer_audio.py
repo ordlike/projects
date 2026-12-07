@@ -1,4 +1,4 @@
-"""Preload and play the determinant answers, and export the synchronized stimulus track."""
+"""Preload and play the answer cues, and export the synchronized stimulus track."""
 
 import math
 import subprocess
@@ -9,30 +9,38 @@ import numpy as np
 from scipy.signal import resample_poly
 from PySide6 import QtCore
 
+from .four_condition import ANSWER_VALUE, OPTION_NUMBER
+
 RATE = 24000
 
 
-def answer_name(value):
+def answer_name(value, cue=ANSWER_VALUE):
+    if cue == OPTION_NUMBER:
+        return f'option_{value}.wav'
     return f'det_{value:+d}.wav'
 
 
-def answer_bank(values, folder, response_seconds):
+def answer_bank(values, folder, response_seconds, *, cue=ANSWER_VALUE):
     if folder is None:
-        with np.load(Path(__file__).with_name('assets') / 'voice_ko.npz') as data:
+        asset = 'voice_options_en.npz' if cue == OPTION_NUMBER else 'voice_ko.npz'
+        with np.load(Path(__file__).with_name('assets') / asset) as data:
             words = dict(data)
     bank = {}
     for value in sorted(set(values)):
         if folder is None:
-            h, t, u = str(abs(value))
-            tokens = [*(['minus'] if value < 0 else []), *([h] if h != '1' else []), 'hundred']
-            if t != '0':
-                tokens.extend([*([t] if t != '1' else []), 'ten'])
-            if u != '0':
-                tokens.append(u)
-            padding = np.zeros(round(.035 * RATE), dtype='<i2')
-            clip = np.concatenate([piece for token in tokens for piece in (words[token], padding)])
+            if cue == OPTION_NUMBER:
+                clip = words[str(value)]
+            else:
+                h, t, u = str(abs(value))
+                tokens = [*(['minus'] if value < 0 else []), *([h] if h != '1' else []), 'hundred']
+                if t != '0':
+                    tokens.extend([*([t] if t != '1' else []), 'ten'])
+                if u != '0':
+                    tokens.append(u)
+                padding = np.zeros(round(.035 * RATE), dtype='<i2')
+                clip = np.concatenate([piece for token in tokens for piece in (words[token], padding)])
         else:
-            path = folder / answer_name(value)
+            path = folder / answer_name(value, cue)
             try:
                 with wave.open(str(path), 'rb') as wav:
                     rate, channels, width = wav.getframerate(), wav.getnchannels(), wav.getsampwidth()
@@ -46,7 +54,7 @@ def answer_bank(values, folder, response_seconds):
             except (OSError, wave.Error, ValueError) as exc:
                 raise ValueError(f'{path.name}: {exc}') from exc
         if not len(clip) or not np.any(clip) or len(clip) / RATE > response_seconds:
-            raise ValueError(f'{answer_name(value)} is silent or exceeds the response period.')
+            raise ValueError(f'{answer_name(value, cue)} is silent or exceeds the response period.')
         peak = np.max(np.abs(clip.astype(float)))
         bank[value] = np.rint(clip * (14000 / peak)).astype('<i2')
     return bank
@@ -61,7 +69,7 @@ class AnswerPlayer(QtCore.QObject):
         super().__init__(parent)
         device = QMediaDevices.defaultAudioOutput()
         if device.isNull():
-            raise ValueError('No speaker was found. Connect a speaker or select simulated audio in a rehearsal.')
+            raise ValueError('No audio output was found. Connect a speaker or headphones and select them as the default output.')
         audio_format = device.preferredFormat()
         audio_format.setSampleFormat(QAudioFormat.SampleFormat.Int16)
         if not device.isFormatSupported(audio_format):

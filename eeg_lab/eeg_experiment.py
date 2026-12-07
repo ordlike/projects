@@ -37,6 +37,8 @@ EVENT_FIELDS = ('event', 'block', 'condition', 'trial', 'number', 'target', 'key
                 'rt_ms', 'planned_s', 'video_file', 'video_time_s', 'host_unix_s',
                 'sample', 'marker_sample', 'marker', 'problem', 'answer', 'expected_answer')
 SAMPLE_FIELDS = (*UNICORN_CHANNELS, 'bad', 'sample', 'time_s', 'host_unix_s', 'counter', 'marker')
+DEFAULT_INTRO_SECONDS = '8'
+DEFAULT_WINDOW_SECONDS = '4'
 
 
 def condition_trims(block, test_block=5):
@@ -892,10 +894,11 @@ class StimulusScreen(QtWidgets.QDialog):
                                           QtCore.Qt.TransformationMode.SmoothTransformation))
         self.video.repaint()
 
-    def render_matrix(self, item, show_choices, distance, stimulus):
+    def render_matrix(self, item, show_choices, distance, stimulus, answer_text):
         self.matrix.item = item
         self.matrix.choices = show_choices
         self.matrix.stimulus = stimulus
+        self.matrix.answer_text = answer_text
         # Qt reports the monitor's physical DPI in widget coordinates.
         horizontal_dpi = self.screen().physicalDotsPerInchX()
         self.matrix.radius = distance * 10 * math.tan(math.radians(2)) * horizontal_dpi / 25.4
@@ -923,6 +926,7 @@ class MatrixDisplay(QtWidgets.QWidget):
     choices = False
     radius = 40
     stimulus = ''
+    answer_text = ''
 
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
@@ -953,8 +957,11 @@ class MatrixDisplay(QtWidgets.QWidget):
                 font.setPixelSize(max(16, round(radius * .55)))
                 painter.setFont(font)
                 a, b = self.item.options
-                painter.drawText(QtCore.QRectF(0, cy + 1.25 * radius, self.width(), 1.3 * radius),
-                                 QtCore.Qt.AlignmentFlag.AlignHCenter, f'1.  {a}                 2.  {b}')
+                options = f'1.  {a}                 2.  {b}'
+                if self.answer_text:
+                    options += f'\nAnswer: {self.answer_text}'
+                painter.drawText(QtCore.QRectF(0, cy + 1.25 * radius, self.width(), 2 * radius),
+                                 QtCore.Qt.AlignmentFlag.AlignHCenter, options)
         painter.end()
 
 
@@ -1004,6 +1011,10 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.task_mode.addItems((*TASK_MODES, *four.STANDALONE_MODES, four.PRESET))
         form.addWidget(QtWidgets.QLabel('Task source'), 0, 0)
         form.addWidget(self.task_mode, 0, 1)
+        self.reset_button = QtWidgets.QPushButton('Reset defaults', clicked=self.reset_defaults)
+        self.reset_button.setAutoDefault(False)
+        self.reset_button.setToolTip('Restore the current task settings. Keep participant details, devices and selected files.')
+        form.addWidget(self.reset_button, 0, 2)
         self.mode = QtWidgets.QComboBox()
         for label, value in (('Current Unicorn LSL connection', 'lsl'), ('Direct Unicorn', 'unicorn'),
                              ('Synthetic rehearsal', 'synthetic')):
@@ -1011,7 +1022,8 @@ class ExperimentDialog(QtWidgets.QDialog):
         form.addWidget(QtWidgets.QLabel('EEG source'), 1, 0)
         form.addWidget(self.mode, 1, 1)
         fields = (('subject', 'Participant code', 'P001'), ('serial', 'Unicorn serial (optional)', ''),
-                  ('video', 'Intro placeholder (s)', '8'), ('chunk', 'EEG window length (s)', '4'),
+                  ('video', 'Intro placeholder (s)', DEFAULT_INTRO_SECONDS),
+                  ('chunk', 'EEG window length (s)', DEFAULT_WINDOW_SECONDS),
                   ('folder', 'Output folder', str(Path.home() / 'EEG-sessions')))
         self.fields = {}
         for row, (name, label, value) in enumerate(fields, start=2):
@@ -1028,8 +1040,10 @@ class ExperimentDialog(QtWidgets.QDialog):
         for speed in (1, 2, 5, 10):
             self.rehearsal_speed.addItem('1× (real time)' if speed == 1 else f'{speed}×', speed)
         self.rehearsal_speed.setToolTip('Applies to synthetic rehearsals. Video files always play at 1×.')
+        self.audio_rehearsal_speed = QtWidgets.QLabel('1× (answer audio)')
         form.addWidget(self.speed_label, 7, 0)
         form.addWidget(self.rehearsal_speed, 7, 1)
+        form.addWidget(self.audio_rehearsal_speed, 7, 1)
 
         self.record_camera = QtWidgets.QCheckBox('Record participant camera')
         self.camera_index = QtWidgets.QSpinBox()
@@ -1117,6 +1131,36 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.preview_timer.stop()
         self.refresh_preview()
 
+    def reset_defaults(self):
+        if self.state != 'idle':
+            return
+        self.fields['chunk'].setText(DEFAULT_WINDOW_SECONDS)
+        if self.fields['video'].isEnabled():
+            self.fields['video'].setText(DEFAULT_INTRO_SECONDS)
+        if not self.seed.isHidden():
+            self.seed.clear()
+        if not self.response_mode.isHidden():
+            self.response_mode.setCurrentIndex(0)
+        if not self.rehearsal_speed.isHidden():
+            self.rehearsal_speed.setCurrentIndex(0)
+        if not self.visualize_answer.isHidden():
+            self.visualize_answer.setChecked(False)
+        self.record_camera.setChecked(self.task_mode.currentText() == four.PRESET)
+
+        defaults = ProtocolTiming()
+        for name, (_, field) in self.timing_fields.items():
+            if not field.isHidden():
+                field.setValue(getattr(defaults, name))
+        for field, value in self.condition_defaults.items():
+            if field.isHidden():
+                continue
+            if isinstance(field, QtWidgets.QComboBox):
+                field.setCurrentIndex(value)
+            else:
+                field.setValue(value)
+        self.preview_timer.stop()
+        self.refresh_preview()
+
     def timing_editor(self):
         box = QtWidgets.QGroupBox('Protocol timing')
         grid = QtWidgets.QGridLayout(box)
@@ -1172,6 +1216,13 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.matrix_trials = QtWidgets.QSpinBox()
         self.matrix_trials.setRange(1, 60)
         self.matrix_trials.setValue(4)
+        self.condition_defaults = {
+            self.four_trial: self.four_trial.currentIndex(),
+            self.four_difficulty: self.four_difficulty.currentIndex(),
+            self.four_distance: self.four_distance.value(),
+            self.condition_duration: self.condition_duration.value(),
+            self.matrix_trials: self.matrix_trials.value(),
+        }
         self.condition_fields = {}
         for i, (label, field) in enumerate((
                 ('Matrix trial length', self.four_trial), ('Matrix difficulty', self.four_difficulty),
@@ -1185,17 +1236,35 @@ class ExperimentDialog(QtWidgets.QDialog):
             self.condition_fields[field] = (widget, field)
             layout.addWidget(widget, row, 2 * col)
             layout.addWidget(field, row, 2 * col + 1)
-        self.four_audio_folder = QtWidgets.QLineEdit(placeholderText='Built-in Korean voice')
+        self.answer_cue = QtWidgets.QComboBox()
+        self.answer_cue.addItem('Option number (one / two)', four.OPTION_NUMBER)
+        self.answer_cue.addItem('Answer value (Korean)', four.ANSWER_VALUE)
+        self.condition_defaults[self.answer_cue] = self.answer_cue.currentIndex()
+        cue_label = QtWidgets.QLabel('Answer cue')
+        layout.addWidget(cue_label, 3, 0)
+        layout.addWidget(self.answer_cue, 3, 1, 1, 3)
+        self.four_audio_folder = QtWidgets.QLineEdit()
         audio_label = QtWidgets.QLabel('Answer WAV folder')
-        layout.addWidget(audio_label, 3, 0)
-        layout.addWidget(self.four_audio_folder, 3, 1, 1, 2)
+        layout.addWidget(audio_label, 4, 0)
+        layout.addWidget(self.four_audio_folder, 4, 1, 1, 2)
         choose = QtWidgets.QPushButton('Browse')
         choose.clicked.connect(self.choose_answer_folder)
-        layout.addWidget(choose, 3, 3)
-        self.audio_fields = (audio_label, self.four_audio_folder, choose)
-        self.simulate_audio = QtWidgets.QCheckBox('Simulate audio in synthetic rehearsal')
-        layout.addWidget(self.simulate_audio, 4, 0, 1, 4)
+        layout.addWidget(choose, 4, 3)
+        self.audio_fields = (cue_label, self.answer_cue, audio_label, self.four_audio_folder, choose)
+        self.answer_cue.currentIndexChanged.connect(self.update_answer_folder_hint)
+        self.update_answer_folder_hint()
+        self.visualize_answer = QtWidgets.QCheckBox('Visualize answer')
+        self.visualize_answer.setToolTip('Show the spoken answer on screen during rehearsal.')
+        layout.addWidget(self.visualize_answer, 5, 0, 1, 4)
         return box
+
+    def update_answer_folder_hint(self):
+        if self.answer_cue.currentData() == four.OPTION_NUMBER:
+            self.four_audio_folder.setPlaceholderText('Built-in English voice')
+            self.four_audio_folder.setToolTip('Optional folder with option_1.wav and option_2.wav.')
+        else:
+            self.four_audio_folder.setPlaceholderText('Built-in Korean voice')
+            self.four_audio_folder.setToolTip('Optional folder with determinant files such as det_+367.wav.')
 
     def choose_answer_folder(self):
         path = QtWidgets.QFileDialog.getExistingDirectory(self, 'Choose answer WAV folder', self.four_audio_folder.text())
@@ -1311,15 +1380,17 @@ class ExperimentDialog(QtWidgets.QDialog):
 
     def update_source(self):
         mode = self.mode.currentData()
+        selected = self.task_mode.currentText()
+        synthetic = mode == 'synthetic'
+        answer_audio = selected == four.PRESET or four.STANDALONE_MODES.get(selected) == 'D'
         self.fields['serial'].setEnabled(mode == 'unicorn')
-        self.speed_label.setVisible(mode == 'synthetic')
-        self.rehearsal_speed.setVisible(mode == 'synthetic')
+        self.speed_label.setVisible(synthetic)
+        self.rehearsal_speed.setVisible(synthetic and not answer_audio)
+        self.audio_rehearsal_speed.setVisible(synthetic and answer_audio)
         camera_enabled = self.record_camera.isChecked()
         self.camera_index.setEnabled(camera_enabled)
         self.rehearsal_speed.setEnabled(not camera_enabled)
-        selected = self.task_mode.currentText()
-        self.simulate_audio.setVisible(mode == 'synthetic' and
-                                       (selected == four.PRESET or four.STANDALONE_MODES.get(selected) == 'D'))
+        self.visualize_answer.setVisible(synthetic and answer_audio)
         if self.state != 'idle' or self.result is not None:
             return
         hints = {
@@ -1328,6 +1399,8 @@ class ExperimentDialog(QtWidgets.QDialog):
             'synthetic': 'No headset is required. Video files always play at 1×.',
         }
         hint = hints[mode]
+        if synthetic and answer_audio:
+            hint = 'No EEG headset is required. D plays the answer through the default audio output at 1×.'
         if camera_enabled:
             hint += '\nCamera recording runs at 1× and saves a synchronized review.'
         self.status.setText(hint)
@@ -1428,21 +1501,22 @@ class ExperimentDialog(QtWidgets.QDialog):
                 raise ValueError('Select an output folder.')
             stream, shared_factory = self.live_source() if mode == 'lsl' else (None, None)
             plan = self.build_plan(seed)
-            rate = self.rehearsal_speed.currentData() if mode == 'synthetic' and not any(plan.clips.values()) and not camera_enabled else 1
             protocol = plan.condition_protocol
-            bank, audio_folder = {}, None
+            bank, audio_folder, cue = {}, None, None
             if isinstance(protocol, four.Protocol) or isinstance(protocol, four.ConditionRun) and protocol.cond == 'D':
                 from .answer_audio import AnswerPlayer, answer_bank
 
                 audio_folder = self.four_audio_folder.text().strip()
                 audio_folder = Path(audio_folder).expanduser() if audio_folder else None
-                if isinstance(protocol, four.ConditionRun):
+                cue = self.answer_cue.currentData()
+                if cue == four.OPTION_NUMBER:
+                    answers = (1, 2)
+                elif isinstance(protocol, four.ConditionRun):
                     answers = [item.det for item in protocol.matrices]
                 else:
                     answers = [item.det for (_, cond), items in protocol.matrices.items() if cond == 'D' for item in items]
-                bank = answer_bank(answers, audio_folder, protocol.trial_seconds - protocol.window - 2)
-                if mode != 'synthetic' or rate == 1 and not self.simulate_audio.isChecked():
-                    player = AnswerPlayer(bank, self)
+                bank = answer_bank(answers, audio_folder, protocol.trial_seconds - protocol.window - 2, cue=cue)
+                player = AnswerPlayer(bank, self)
             from .session_video import SessionVideo
             base = Path(values['folder']).expanduser()
             base.mkdir(parents=True, exist_ok=True)
@@ -1454,7 +1528,7 @@ class ExperimentDialog(QtWidgets.QDialog):
                 write_csv(manifest_path, four.MANIFEST_FIELDS,
                           ([row.get(field) for field in four.MANIFEST_FIELDS] for row in rows))
             journal = (folder / 'events.csv').open('w', newline='', encoding='utf-8')
-        except (OSError, TypeError, AttributeError, ValueError, ImportError, csv.Error) as exc:
+        except (OSError, TypeError, AttributeError, RuntimeError, ValueError, ImportError, csv.Error) as exc:
             if player is not None:
                 player.close()
                 player.deleteLater()
@@ -1477,7 +1551,9 @@ class ExperimentDialog(QtWidgets.QDialog):
         else:
             response_mode = 'numeric' if protocol else 'mental' if task in ARITHMETIC else self.response_mode.currentData()
         self.collect_responses = response_mode not in ('mental', 'none')
-        self.rate = rate
+        self.rate = 1
+        if mode == 'synthetic' and not (self.has_video or camera_enabled or player is not None):
+            self.rate = self.rehearsal_speed.currentData()
         self.perf_origin = time.perf_counter()
         self.unix_origin = time.time()
         self.clock_origin = None
@@ -1515,9 +1591,11 @@ class ExperimentDialog(QtWidgets.QDialog):
             if bank:
                 from .answer_audio import RATE, answer_name
 
-                self.info.update(simulated_audio=player is None, audio_source='user WAV' if audio_folder else 'built-in Korean',
-                                 audio_durations_s={answer_name(value): len(clip) / RATE for value, clip in bank.items()},
-                                 audio_timing='estimated from the audio output stream clock; simulated in silent rehearsal')
+                voice = 'built-in English' if cue == four.OPTION_NUMBER else 'built-in Korean'
+                self.info.update(simulated_audio=False, visualize_answer=mode == 'synthetic' and self.visualize_answer.isChecked(),
+                                 answer_cue=cue, audio_source='user WAV' if audio_folder else voice,
+                                 audio_durations_s={answer_name(value, cue): len(clip) / RATE for value, clip in bank.items()},
+                                 audio_timing='estimated from the audio output stream clock')
             del self.info['test_block']
             del self.info['protocol_timing']
         factories = {'synthetic': lambda: SyntheticSource(self.now), 'unicorn': lambda: UnicornSource(values['serial']),
@@ -1561,17 +1639,22 @@ class ExperimentDialog(QtWidgets.QDialog):
             return
         video = self.session_video
         audio = self.answer_player
+        timed_out = time.perf_counter() > self.ready_deadline
         if video.camera_index is not None and video.camera_done.is_set():
             self.finish(False, video.camera_error or 'The camera stopped before the experiment began.')
-        elif self.capture.done.is_set():
+            return
+        if self.capture.done.is_set():
             self.finish(False, self.capture.failure or 'The EEG stream stopped.')
-        elif audio is not None and audio.failed:
-            self.finish(False, 'The default speaker stopped before the experiment began.')
-        elif self.capture.ready.is_set() and video.ready.is_set() and (audio is None or audio.ready):
+            return
+        sources_ready = self.capture.ready.is_set() and video.ready.is_set()
+        if audio is not None and audio.failed:
+            self.finish(False, 'Could not start the default audio output. Select a working speaker or headphones.')
+            return
+        if sources_ready and (audio is None or audio.ready):
             if not isinstance(self.condition_protocol, four.ConditionRun):
                 self.ready_timer.stop()
             self.show_screen()
-        elif time.perf_counter() > self.ready_deadline:
+        elif timed_out:
             waiting_for = ('valid EEG samples' if not self.capture.ready.is_set() else
                            'the participant camera' if not video.ready.is_set() else 'the speaker')
             self.finish(False, f'Timed out while waiting for {waiting_for}.')
@@ -1773,8 +1856,8 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.session_video.submit_task(self.screen.grab().toImage(), presented)
         return presented
 
-    def four_display(self, stimulus='', matrix=None, *, choices=False):
-        self.screen.render_matrix(matrix, choices, self.condition_protocol.viewing_distance, stimulus)
+    def four_display(self, stimulus='', matrix=None, *, choices=False, answer_text=''):
+        self.screen.render_matrix(matrix, choices, self.condition_protocol.viewing_distance, stimulus, answer_text)
         presented = self.now()
         self.session_video.submit_task(self.screen.grab().toImage(), presented)
         return presented
@@ -1782,7 +1865,10 @@ class ExperimentDialog(QtWidgets.QDialog):
     def activate_four_stage(self, stage):
         kind = stage.kind
         if kind == 'four_cue':
-            when = self.render(f'{stage.cond} · {stage.condition}\n\n{four.INSTRUCTIONS[stage.cond]}', 36)
+            instruction = four.INSTRUCTIONS[stage.cond]
+            if stage.cond == 'D' and self.info['answer_cue'] == four.OPTION_NUMBER:
+                instruction = '가운데 점을 보면서 기다리세요.\n“one”이면 1, “two”면 2를 누르세요.'
+            when = self.render(f'{stage.cond} · {stage.condition}\n\n{instruction}', 36)
             if stage.segment == 1:
                 self.info.update(main_planned_s=self.offset, main_host_unix_s=when)
         elif kind == 'transition':
@@ -1799,7 +1885,10 @@ class ExperimentDialog(QtWidgets.QDialog):
             when = self.render(feedback, 36)
             self.record('practice_result', stage, when=when, correct=int(passed))
         elif kind in ('matrix', 'choice'):
-            when = self.four_display(matrix=stage.matrix, choices=kind == 'choice')
+            choices = kind == 'choice'
+            show_answer = choices and stage.cond == 'D' and self.info.get('visualize_answer', False)
+            answer_text = str(self.spoken_answer(stage)) if show_answer else ''
+            when = self.four_display(matrix=stage.matrix, choices=choices, answer_text=answer_text)
         elif kind == 'digit':
             when = self.four_display(str(stage.number))
         elif kind == 'matrix_fixation' and self.answered:
@@ -1833,8 +1922,7 @@ class ExperimentDialog(QtWidgets.QDialog):
             self.record('no_response', stage, when=when, status='no_response')
         elif stage.kind == 'choice':
             cue = self.audio_cues.get(stage)
-            if cue is not None and not cue.get('error') and (
-                    'start' not in cue or self.answer_player is not None and 'end' not in cue):
+            if cue is not None and not cue.get('error') and 'end' not in cue:
                 self.answer_state(stage, 'error')
                 self.answer_player.stop()
             if not self.answered and not (cue and cue.get('error')):
@@ -1874,22 +1962,23 @@ class ExperimentDialog(QtWidgets.QDialog):
             status = 'locked_key' if stage.kind == 'matrix' or locked and key in (1, 2) else 'stray_key'
             self.record(status, stage, when=when, status=status, key=logged)
 
+    def spoken_answer(self, stage):
+        if self.info['answer_cue'] == four.OPTION_NUMBER:
+            return stage.matrix.correct_key
+        return stage.matrix.det
+
     def play_answer(self, stage):
         from .answer_audio import RATE, answer_name
 
-        value = stage.matrix.det
+        value = self.spoken_answer(stage)
+        filename = answer_name(value, self.info['answer_cue'])
         when = self.now()
-        self.audio_cues[stage] = {'duration': len(self.answer_bank[value]) / RATE, 'command': when}
-        self.record('audio_command', stage, when=when, audio_cmd_s=when, audio_file=answer_name(value),
-                    audio_dur_s=self.audio_cues[stage]['duration'])
-        if self.answer_player is not None:
-            self.answer_player.play(value, lambda state, lag: self.answer_state(stage, state, lag))
-        else:
-            self.answer_state(stage, 'start')
+        duration = len(self.answer_bank[value]) / RATE
+        self.audio_cues[stage] = {'duration': duration, 'command': when, 'value': value, 'filename': filename}
+        self.record('audio_command', stage, when=when, audio_cmd_s=when, audio_file=filename, audio_dur_s=duration)
+        self.answer_player.play(value, lambda state, lag: self.answer_state(stage, state, lag))
 
     def answer_state(self, stage, state, lag=0):
-        from .answer_audio import answer_name
-
         cue = self.audio_cues[stage]
         when = max(cue['command'], self.now() - lag)
         if state == 'error':
@@ -1897,10 +1986,10 @@ class ExperimentDialog(QtWidgets.QDialog):
                 return
             cue['error'] = True
             cue['end'] = when
-            self.record('audio_error', stage, when=when, status='tech_error', audio_file=answer_name(stage.matrix.det))
+            self.record('audio_error', stage, when=when, status='tech_error', audio_file=cue['filename'])
         elif state not in cue:
             cue[state] = when
-            self.record(f'audio_{state}', stage, when=when, audio_file=answer_name(stage.matrix.det),
+            self.record(f'audio_{state}', stage, when=when, audio_file=cue['filename'],
                         audio_cmd_s=cue['command'], audio_start_s=cue.get('start'), audio_dur_s=cue['duration'])
 
     def task_hint(self, stage):
@@ -2009,8 +2098,8 @@ class ExperimentDialog(QtWidgets.QDialog):
             return
         from .answer_audio import add_review_audio, export_audio
 
-        clips = [(cue['start'], min(cue.get('end', ended), ended), stage.matrix.det)
-                 for stage, cue in self.audio_cues.items() if 'start' in cue]
+        clips = [(cue['start'], min(cue.get('end', ended), ended), cue['value'])
+                 for cue in self.audio_cues.values() if 'start' in cue]
         try:
             track = export_audio(self.folder, clips, self.clock_origin, ended, self.answer_bank)
             if track is not None:

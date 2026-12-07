@@ -61,6 +61,7 @@ def main():
         bundle('--add-binary', board_lib / name, 'brainflow/lib')
     bundle('--add-data', ROOT / 'licenses' / 'Unicorn.txt', 'licenses')
     bundle('--add-data', ROOT / 'assets' / 'voice_ko.npz', 'eeg_lab/assets')
+    bundle('--add-data', ROOT / 'assets' / 'voice_options_en.npz', 'eeg_lab/assets')
 
     for location in map(Path, ffpyplayer.dep_bins):
         folder = location.parent.name

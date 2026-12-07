@@ -10,6 +10,7 @@ from itertools import combinations, permutations, product
 from statistics import median
 
 PRESET = 'Four-condition (A/B/C/D)'
+OPTION_NUMBER, ANSWER_VALUE = 'option_number', 'answer_value'
 LABELS = {'A': 'Rest', 'B': '2-back', 'C': 'Determinant', 'D': 'Listen and select'}
 STANDALONE_MODES = {f'{cond} · {label}': cond for cond, label in LABELS.items()}
 ORDERS = ('ABDC', 'BCAD', 'CDBA', 'DACB')

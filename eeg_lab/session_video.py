@@ -130,6 +130,7 @@ class SessionVideo:
         self.task_error = ''
         self.dropped = 0
         self.review_progress = None
+        self.review_cancel = threading.Event()
         self.ended = None
         self.task_frames = Queue(maxsize=45)
 
@@ -198,7 +199,7 @@ class SessionVideo:
         finally:
             done.set()
 
-    def export(self, parts, events, origin, end, channels, *, eeg_start_sample=None, sample_rate=250):
+    def export(self, parts, events, origin, end, channels, *, eeg_start_sample=None, sample_rate=250, audio_track=None):
         camera_done = self.camera_done.wait(8)
         task_done = self.task_done.wait(8)
         warnings = [message for message in (self.camera_error, self.task_error) if message]
@@ -217,16 +218,34 @@ class SessionVideo:
             'review': None,
             'warnings': warnings,
         }
-        if origin is not None and end > origin and (participant_ok or task_ok):
+        if not self.review_cancel.is_set() and origin is not None and end > origin and (participant_ok or task_ok):
+            temporary = self.folder / '.review.tmp.mp4'
             try:
-                result['eeg_timing'] = render_review(
-                    self.folder, self.participant if participant_ok else None, self.task if task_ok else None,
+                timing = render_review(
+                    temporary, self.participant if participant_ok else None, self.task if task_ok else None,
                     parts, events, origin, end, channels, self.set_progress,
+                    cancel=self.review_cancel,
                     camera_enabled=self.camera_index is not None, eeg_start_sample=eeg_start_sample, sample_rate=sample_rate,
                 )
-                result['review'] = 'review.mp4'
+                review_audio = False
+                if timing is not None and audio_track is not None and not self.review_cancel.is_set():
+                    from .answer_audio import add_review_audio
+
+                    try:
+                        review_audio = add_review_audio(temporary, audio_track, cancel=self.review_cancel)
+                    except (OSError, RuntimeError) as exc:
+                        warnings.append(f'Could not add the answer audio to review.mp4. {exc}')
+                if timing is not None and not self.review_cancel.is_set():
+                    temporary.replace(self.folder / 'review.mp4')
+                    result.update(review='review.mp4', eeg_timing=timing)
+                    if review_audio:
+                        result['review_audio'] = True
             except Exception as exc:
                 warnings.append(f'Could not create review.mp4. {exc}')
+            finally:
+                temporary.unlink(missing_ok=True)
+        if result['review'] is None and self.review_cancel.is_set():
+            result['review_cancelled'] = True
         return result
 
     def set_progress(self, percent):
@@ -377,9 +396,8 @@ def draw_condition(frame, text):
         :, :3 * image.width()].reshape(area.shape)
 
 
-def render_review(folder, participant, task, parts, events, origin, end, channels, progress, *,
-                  camera_enabled=True, eeg_start_sample=None, sample_rate=250):
-    temporary = folder / '.review.tmp.mp4'
+def render_review(destination, participant, task, parts, events, origin, end, channels, progress, *,
+                  cancel, camera_enabled=True, eeg_start_sample=None, sample_rate=250):
     eeg = ReviewEEG.from_capture(parts, channels, origin, end - origin, eeg_start_sample, sample_rate)
     changes = [e for e in events if e['event'] in ('condition_start', 'condition_end')]
     change_index = 0
@@ -387,13 +405,17 @@ def render_review(folder, participant, task, parts, events, origin, end, channel
     try:
         subject = TimedReader(participant)
         stimulus = TimedReader(task)
-        writer = VideoEncoder(temporary, REVIEW_SIZE, REVIEW_FPS)
+        if cancel.is_set():
+            return None
+        writer = VideoEncoder(destination, REVIEW_SIZE, REVIEW_FPS)
         condition = 'Between conditions'
         camera_label = 'Participant camera' if camera_enabled else 'Camera off'
         header = np.full((32, REVIEW_SIZE[0], 3), BG, dtype=np.uint8)
         draw_condition(header, condition)
         total_frames = max(1, math.ceil((end - origin) * REVIEW_FPS))
         for index in range(total_frames):
+            if cancel.is_set():
+                return None
             seconds = index / REVIEW_FPS
             when = origin + seconds
             while change_index < len(changes) and changes[change_index]['host_unix_s'] <= when:
@@ -417,9 +439,6 @@ def render_review(folder, participant, task, parts, events, origin, end, channel
             draw_eeg(frame, eeg, seconds, channels)
             writer.write(frame, seconds)
             progress((index + 1) * 100 // total_frames)
-        writer.close()
-        writer = None
-        temporary.replace(folder / 'review.mp4')
         return eeg.timing
     finally:
         if writer is not None:
@@ -428,4 +447,3 @@ def render_review(folder, participant, task, parts, events, origin, end, channel
             stimulus.close()
         if subject is not None:
             subject.close()
-        temporary.unlink(missing_ok=True)

@@ -1101,7 +1101,8 @@ class ExperimentDialog(QtWidgets.QDialog):
         self.start_button = QtWidgets.QPushButton('Start experiment', clicked=self.start)
         self.start_button.setObjectName('primary')
         actions.addWidget(self.start_button)
-        actions.addWidget(QtWidgets.QPushButton('Close / Stop', clicked=self.reject))
+        self.close_button = QtWidgets.QPushButton('Close / Stop', clicked=self.reject)
+        actions.addWidget(self.close_button)
         self.analysis_button = QtWidgets.QPushButton('Analyze session', clicked=self.analyze)
         self.analysis_button.setEnabled(False)
         actions.addWidget(self.analysis_button)
@@ -1872,7 +1873,7 @@ class ExperimentDialog(QtWidgets.QDialog):
             instruction = instructions[stage.cond]
             if stage.cond == 'D' and self.info['answer_cue'] == four.OPTION_NUMBER:
                 action = '속으로 고르세요.' if mental else '누르세요.'
-                instruction = f'가운데 점을 보면서 기다리세요.\n“one”이면 1, “two”면 2를 {action}'
+                instruction = f'가운데 점을 보며 기다리다가,\n“one”이 들리면 1, “two”가 들리면 2를 {action}'
             when = self.render(f'{stage.cond} · {stage.condition}\n\n{instruction}', 36)
             if stage.segment == 1:
                 self.info.update(main_planned_s=self.offset, main_host_unix_s=when)
@@ -2072,14 +2073,24 @@ class ExperimentDialog(QtWidgets.QDialog):
                     write_session_info(self.folder, self.info)
                 except OSError as exc:
                     success, error = False, str(exc)
+            track = None
+            audio_warning = ''
+            if self.condition_protocol:
+                try:
+                    track = self.export_answer_audio(ended)
+                except Exception as exc:
+                    audio_warning = f'Could not save the answer audio track. {exc}'
             try:
                 video = self.session_video.export(self.capture.parts, self.events, self.clock_origin,
                                                   ended, UNICORN_CHANNELS,
-                                                  eeg_start_sample=self.review_start_sample, sample_rate=FS)
+                                                  eeg_start_sample=self.review_start_sample, sample_rate=FS,
+                                                  audio_track=track)
             except Exception as exc:
                 video = {'review': None, 'warnings': [f'Video export failed. {exc}']}
-            if self.condition_protocol:
-                self.export_answer_audio(ended, video)
+            if track is not None:
+                video['task_audio'] = track.name
+            if audio_warning:
+                video['warnings'].append(audio_warning)
             self.info.update(complete=success, reason=error, video=video)
             try:
                 write_session_info(self.folder, self.info)
@@ -2090,32 +2101,27 @@ class ExperimentDialog(QtWidgets.QDialog):
         threading.Thread(target=finalize, daemon=True).start()
         self.save_timer.start()
 
-    def export_answer_audio(self, ended, video):
+    def export_answer_audio(self, ended):
         if not self.audio_cues:
-            return
-        from .answer_audio import add_review_audio, export_audio
+            return None
+        from .answer_audio import export_audio
 
         clips = [(cue['start'], min(cue.get('end', ended), ended), cue['value'])
                  for cue in self.audio_cues.values() if 'start' in cue]
-        try:
-            track = export_audio(self.folder, clips, self.clock_origin, ended, self.answer_bank)
-            if track is not None:
-                video['task_audio'] = track.name
-                if video['review']:
-                    add_review_audio(self.folder / video['review'], track)
-                    video['review_audio'] = True
-        except Exception as exc:
-            video['warnings'].append(f'Could not export the answer audio: {exc}')
+        return export_audio(self.folder, clips, self.clock_origin, ended, self.answer_bank)
 
     def check_save(self):
         try:
             complete, reason, windows, video = self.saved.get_nowait()
         except Empty:
-            if self.session_video and self.session_video.review_progress is not None:
+            if not self.session_video.review_cancel.is_set() and self.session_video.review_progress is not None:
                 self.status.setText(f'Creating synchronized review… {self.session_video.review_progress}%')
             return
         self.save_timer.stop()
         self.state = 'idle'
+        if self.session_video.review_cancel.is_set():
+            super().reject()
+            return
         self.start_button.setEnabled(True)
         self.settings.setEnabled(True)
         self.output_button.setEnabled(True)
@@ -2155,5 +2161,9 @@ class ExperimentDialog(QtWidgets.QDialog):
     def reject(self):
         if self.state == 'idle':
             super().reject()
+        elif self.state == 'saving':
+            self.session_video.review_cancel.set()
+            self.status.setText('Stopping review and saving session files…')
+            self.close_button.setEnabled(False)
         else:
             self.abort()

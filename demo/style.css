@@ -1,0 +1,446 @@
+/* 중급닌자 필기시험 "컨닝 적발" 데모 · 룩앤필 프로토타입
+   무대는 1600×900 고정 크기로 그리고, 창 크기에 맞춰 통째로 확대·축소한다. */
+
+@property --a { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+
+:root {
+  --ink: #1a1512;
+  --paper: #f3e9d0;
+  --paper-2: #e4d6b2;
+  --cream: #fff8e6;
+  --wood: #5a3f29;
+  --red: #c8321f;
+  --red-d: #8f1d12;
+  --leaf: #2f7a52;
+  --teal: #63dfc7;          /* EEG 앱의 강조색 */
+  --amber: #ffc38b;
+  --hot: #ff7a5c;
+  --f-display: 'Black Han Sans', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif;
+  --f-brush: 'Nanum Brush Script', 'East Sea Dokdo', 'Apple SD Gothic Neo', 'Malgun Gothic', cursive;
+  --f-kanji: 'Yuji Boku', 'Hiragino Mincho ProN', 'Yu Mincho', 'Batang', serif;
+  --f-body: 'Gowun Batang', 'Apple SD Gothic Neo', 'Malgun Gothic', serif;
+  --f-ui: 'Noto Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0; overflow: hidden; background: #000; color: var(--ink);
+  font-family: var(--f-ui); -webkit-font-smoothing: antialiased;
+  user-select: none; -webkit-user-select: none;
+}
+button { font: inherit; color: inherit; cursor: pointer; }
+kbd {
+  display: inline-block; padding: 0 .55em; border: 2px solid currentColor; border-radius: .5em;
+  font-family: var(--f-ui); font-size: .55em; font-weight: 700; line-height: 1.5;
+  opacity: .7; vertical-align: middle;
+}
+svg.defs { position: absolute; width: 0; height: 0; overflow: hidden; }
+
+/* ---------- 무대 ---------- */
+#viewport { position: fixed; inset: 0; }
+#stage {
+  position: absolute; left: 50%; top: 50%; width: 1600px; height: 900px; margin: -450px 0 0 -800px;
+  transform: scale(var(--k, 1)); overflow: hidden; background: #0c0806;
+}
+#shaker { position: absolute; inset: 0; }
+#world {
+  position: absolute; inset: 0; z-index: 0; display: grid; grid-template-rows: 64px minmax(0, 1fr) 46px;
+  background:
+    radial-gradient(ellipse 80% 60% at 50% 30%, rgba(255, 206, 140, .2), transparent 70%),
+    repeating-linear-gradient(90deg, rgba(0, 0, 0, .22) 0 3px, transparent 3px 200px),
+    repeating-linear-gradient(0deg, rgba(255, 255, 255, .025) 0 2px, transparent 2px 7px),
+    linear-gradient(#523a27, #2e2015);
+}
+#world::before {
+  content: "試験"; position: absolute; right: -30px; bottom: -150px; pointer-events: none;
+  font-family: var(--f-kanji); font-size: 620px; line-height: 1; color: #000; opacity: .07;
+}
+
+/* ---------- 상단 ---------- */
+.hud {
+  position: relative; z-index: 1; display: flex; align-items: center; justify-content: space-between;
+  padding: 0 22px; background: linear-gradient(#1b140f, #0f0b08); border-bottom: 3px solid #000; color: var(--paper);
+}
+.hud-title { display: flex; align-items: center; gap: 14px; font-family: var(--f-display); font-size: 31px; white-space: nowrap; }
+.hud-title b { font-weight: 400; }
+.hud-title .seal {
+  display: grid; place-items: center; width: 42px; height: 42px; background: var(--red); color: var(--cream);
+  font-family: var(--f-kanji); font-size: 27px; border-radius: 6px; transform: rotate(-5deg); box-shadow: 0 2px 0 #000;
+}
+.hud-title i { font-style: normal; font-family: var(--f-brush); font-size: 40px; color: var(--amber); transform: translateY(2px); }
+.hud-meta { display: flex; align-items: baseline; gap: 28px; white-space: nowrap; }
+.meta { font-size: 16px; }
+.meta em { font-style: normal; opacity: .6; margin-right: 8px; }
+.meta b { font-family: var(--f-display); font-weight: 400; font-size: 25px; color: var(--amber); }
+
+/* ---------- 본문 ---------- */
+.cols { position: relative; z-index: 1; display: grid; grid-template-columns: 340px minmax(0, 1fr) 340px; gap: 16px; padding: 14px 16px; min-height: 0; }
+.col { display: flex; flex-direction: column; gap: 14px; min-height: 0; min-width: 0; }
+
+.card {
+  position: relative; overflow: hidden; border: 3px solid var(--ink); border-radius: 8px;
+  background: linear-gradient(180deg, var(--paper), var(--paper-2));
+  box-shadow: 0 5px 0 rgba(0, 0, 0, .4), inset 0 0 36px rgba(120, 86, 30, .2);
+}
+.card > h3 {
+  display: flex; align-items: baseline; justify-content: space-between; height: 38px; margin: 0; padding: 0 14px;
+  background: var(--ink); color: var(--paper); font-family: var(--f-display); font-weight: 400; font-size: 22px;
+  line-height: 38px; letter-spacing: 1px; white-space: nowrap;
+}
+.card > h3 small { font-family: var(--f-ui); font-size: 15px; letter-spacing: 0; opacity: .75; }
+.card > h3 small b { font-family: var(--f-display); font-weight: 400; font-size: 20px; color: var(--amber); }
+
+/* 그림 자리: 자체 제작 그림이 기본이고, 스틸 파일이 읽히면 그 위를 덮는다 */
+.slot { position: relative; margin: 0; overflow: hidden; background: #111; }
+.slot > .art, .slot > img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.slot > img { display: none; object-fit: cover; object-position: var(--pos, 50% 35%); }
+.slot.has-art > img { display: block; }
+.slot.has-art > .art { display: none; }
+.slot.has-art:not(.pin)::after {      /* 스틸에 망점을 살짝 얹어 화면의 잉크 느낌과 맞춘다 */
+  content: ""; position: absolute; inset: 0; pointer-events: none; mix-blend-mode: multiply;
+  background: radial-gradient(rgba(0, 0, 0, .16) 1px, transparent 1.5px) 0 0 / 4px 4px;
+}
+
+/* 왼쪽: 시험관 */
+.proctor .slot { height: 236px; border-bottom: 3px solid var(--ink); --pos: 50% 34%; }
+.proctor .glow {
+  position: absolute; inset: 0; z-index: 2; pointer-events: none; opacity: var(--sus, 0); transition: opacity .45s;
+  background: radial-gradient(ellipse at 50% 45%, transparent 30%, rgba(214, 40, 22, .85) 100%);
+}
+.bubble {
+  position: relative; display: grid; align-items: center; min-height: 78px; margin: 14px 12px 12px; padding: 6px 14px;
+  background: var(--cream); border: 3px solid var(--ink); border-radius: 14px;
+  font-family: var(--f-brush); font-size: 34px; line-height: 1.05;
+}
+.bubble::before, .bubble::after { content: ""; position: absolute; left: 44px; border: 9px solid transparent; }
+.bubble::before { top: -21px; border-bottom-color: var(--ink); }
+.bubble::after { top: -15px; border-bottom-color: var(--cream); }
+
+/* 왼쪽: 감시 기록부 */
+.ledger { flex: 1; display: flex; flex-direction: column; }
+.ledger .banner { display: none; flex: none; height: 126px; border-bottom: 3px solid var(--ink); --pos: 78% 46%; }
+.ledger .banner.has-art { display: block; }
+.board { flex: 1; display: flex; align-items: center; gap: 16px; padding: 10px 14px; }
+.tally { flex: none; width: 146px; height: 146px; background: var(--cream); border: 3px solid var(--ink); border-radius: 8px; }
+.tally svg { display: block; width: 100%; height: 100%; }
+.tally path { fill: none; stroke: var(--ink); stroke-width: 11; stroke-linecap: round; opacity: .1; }
+.tally path.on { opacity: 1; stroke: var(--red-d); }
+.tally path.off { opacity: 0; }
+.count { font-family: var(--f-display); line-height: 1; white-space: nowrap; }
+.count b { font-weight: 400; font-size: 76px; color: var(--red-d); }
+.count small { margin-left: 6px; font-size: 30px; opacity: .55; }
+.tally-info p { margin: 8px 0 0; font-family: var(--f-body); font-weight: 700; font-size: 19px; line-height: 1.35; }
+
+/* 가운데: 수험자와 시험지 */
+.row-a { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 14px; height: 292px; }
+.examinee, .sheet { display: flex; flex-direction: column; }
+.examinee .slot { flex: 1; --pos: 50% 30%; }
+.face-noload { display: none; }
+.glasses-on .face-noload { display: block; }
+.glasses-on .face-load { display: none; }
+.worn {
+  position: absolute; z-index: 4; left: 35.5%; top: 26%; width: 29%; height: 15%; display: none;
+  color: var(--teal); filter: drop-shadow(0 0 5px rgba(99, 223, 199, .95));
+}
+.glasses-on .slot.has-art > .worn { display: block; }
+.scan {
+  position: absolute; inset: 0; z-index: 3; pointer-events: none; opacity: 0; transition: opacity .25s;
+  background:
+    repeating-linear-gradient(0deg, rgba(99, 223, 199, .16) 0 2px, transparent 2px 7px),
+    linear-gradient(rgba(99, 223, 199, .04), rgba(99, 223, 199, .2));
+}
+.glasses-on .scan { opacity: 1; }
+.badge {
+  position: absolute; left: 10px; bottom: 10px; z-index: 5; display: flex; align-items: center; gap: 8px;
+  padding: 3px 14px 3px 9px; background: #0c1f1c; color: var(--teal); border: 2px solid var(--teal); border-radius: 999px;
+  font-family: var(--f-display); font-size: 20px; box-shadow: 0 0 16px rgba(99, 223, 199, .7);
+  opacity: 0; transform: translateY(8px); transition: opacity .2s, transform .2s;
+}
+.badge svg { width: 46px; height: 17px; }
+.glasses-on .badge { opacity: 1; transform: none; }
+
+.sheet-body {
+  flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 206px;
+  background: repeating-linear-gradient(transparent 0 37px, rgba(70, 100, 150, .16) 37px 38px), #fffdf4;
+}
+.ask { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 6px 8px; }
+.problem { display: flex; align-items: center; gap: 16px; }
+.matrix {
+  display: grid; grid-template-columns: repeat(2, auto); gap: 2px 26px; padding: 2px 18px;
+  border-left: 6px solid var(--ink); border-right: 6px solid var(--ink);
+  font-family: var(--f-display); font-size: 52px; line-height: 1.1; text-align: center;
+}
+.eq { font-family: var(--f-display); font-size: 44px; white-space: nowrap; }
+.options { display: flex; gap: 26px; font-weight: 700; font-size: 25px; white-space: nowrap; }
+.options b { margin-left: 4px; font-family: var(--f-display); font-weight: 400; font-size: 31px; }
+.scratch { position: relative; padding: 8px 10px; border-left: 2px dashed rgba(26, 21, 18, .3); }
+.scratch em { font-style: normal; font-weight: 700; font-size: 16px; opacity: .5; }
+.work {
+  display: flex; flex-direction: column; gap: 3px; margin-top: 8px; transform: rotate(-2deg);
+  font-family: var(--f-brush); font-size: 32px; line-height: 1.05; color: #2d4a7c; white-space: nowrap;
+}
+.work span { opacity: 0; transition: opacity .2s; }
+.work span.on { opacity: 1; }
+.glasses-on .work { display: none; }
+.whisper {
+  display: none; margin-top: 16px; padding: 10px 10px 12px; text-align: center;
+  background: #0c1f1c; color: var(--teal); border: 2px solid var(--teal); border-radius: 12px;
+  font-family: var(--f-display); font-size: 27px; line-height: 1.2; box-shadow: 0 0 20px rgba(99, 223, 199, .65);
+}
+.whisper small { display: block; margin-bottom: 3px; font-family: var(--f-ui); font-size: 15px; opacity: .85; }
+.glasses-on .whisper { display: block; }
+
+/* 가운데: 뇌파 판독기 (이 부분만 EEG 앱의 남색 팔레트) */
+.eeg { display: grid; grid-template-columns: minmax(0, 1fr) 190px; grid-template-rows: 38px minmax(0, 1fr); height: 232px; }
+.eeg > h3 { grid-column: 1 / -1; }
+.eeg canvas { display: block; width: 100%; height: 100%; background: #0f1821; }
+.readout {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
+  padding: 6px 12px; background: #14212c; color: #e5edf4; border-left: 3px solid var(--ink);
+}
+.ring { position: relative; width: 90px; height: 90px; }
+.ring svg { display: block; width: 100%; height: 100%; transform: rotate(-90deg); }
+.ring circle { fill: none; stroke-width: 9; }
+.ring .track { stroke: #2b3b49; }
+.ring .bar { stroke: var(--teal); stroke-linecap: round; stroke-dasharray: 289.03; stroke-dashoffset: 289.03; }
+.ring .mark {
+  position: absolute; inset: 0; display: grid; place-items: center; transition: opacity .4s;
+  font-family: var(--f-kanji); font-size: 62px; line-height: 1;
+}
+.ring .mark.load { color: var(--teal); }
+.ring .mark.noload { color: var(--hot); }
+.ring .mark.old { opacity: .2; }
+.vtext { font-family: var(--f-display); font-size: 23px; white-space: nowrap; color: #9dafbf; }
+.vtext[data-v="load"] { color: var(--teal); }
+.vtext[data-v="noload"] { color: var(--hot); }
+.bars { display: grid; gap: 4px; width: 100%; font-size: 14px; color: #9dafbf; }
+.bars label { display: grid; grid-template-columns: 66px 1fr; align-items: center; gap: 6px; white-space: nowrap; }
+.bars i { display: block; height: 8px; overflow: hidden; background: #2b3b49; border-radius: 4px; }
+.bars b { display: block; width: 50%; height: 100%; background: var(--teal); border-radius: 4px; }
+.bars label:last-child b { background: var(--amber); }
+
+/* 가운데: 조작 */
+.controls { flex: 1; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 22px; padding: 12px 18px; }
+.glasses-btn {
+  display: flex; align-items: center; gap: 14px; padding: 16px 22px; white-space: nowrap;
+  background: var(--cream); border: 3px solid var(--ink); border-radius: 16px; box-shadow: 0 6px 0 var(--ink);
+  font-family: var(--f-display); font-size: 34px;
+  transition: background .15s, color .15s, box-shadow .15s, transform .05s;
+}
+.glasses-btn svg { width: 84px; height: 31px; }
+.glasses-btn:active { transform: translateY(4px); box-shadow: 0 2px 0 var(--ink); }
+.glasses-on .glasses-btn { background: #0c1f1c; color: var(--teal); box-shadow: 0 6px 0 #000, 0 0 30px rgba(99, 223, 199, .75); }
+.glasses-btn.locked { opacity: .8; cursor: default; }
+.hint { margin: 0; font-family: var(--f-body); font-weight: 700; font-size: 21px; line-height: 1.45; }
+.hint b { padding: 0 8px; background: var(--ink); color: var(--paper); border-radius: 6px; font-family: var(--f-ui); font-size: .8em; }
+
+/* 오른쪽: 적발 */
+.slots { display: flex; justify-content: center; gap: 6px; height: 128px; padding: 10px 8px 0; }
+.kslot { position: relative; flex: 0 1 56px; height: 118px; overflow: hidden; }
+.kslot svg {
+  position: absolute; left: 50%; top: -9px; width: 150px; height: 30px;
+  transform-origin: 0 50%; transform: rotate(86deg); opacity: .14; filter: grayscale(1) brightness(.4);
+}
+.kslot.stuck svg { opacity: 1; filter: drop-shadow(-3px 2px 2px rgba(0, 0, 0, .35)); }
+.plank { height: 24px; margin: 0 8px; background: linear-gradient(#9a7148, #6b4a2e); border: 3px solid var(--ink); border-radius: 4px; }
+.points { margin: 0; padding: 7px 14px 9px; text-align: center; font-family: var(--f-body); font-weight: 700; font-size: 20px; }
+.points b { font-family: var(--f-display); font-weight: 400; font-size: 31px; color: var(--red-d); }
+
+/* 오른쪽: 판독 기록 */
+.loggrid { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; padding: 10px 12px 12px; }
+.cell {
+  display: grid; place-items: center; aspect-ratio: 1; border: 1.5px dashed rgba(26, 21, 18, .28); border-radius: 5px;
+  font-family: var(--f-kanji); font-size: 19px; line-height: 1;
+}
+.cell.off { visibility: hidden; }
+.cell.load { border: 2px solid var(--leaf); color: var(--leaf); background: rgba(47, 122, 82, .1); }
+.cell.noload { border: 2px solid var(--red); color: var(--red); background: rgba(200, 50, 31, .1); }
+.cell.catch { background: var(--red); color: var(--cream); }
+.cell.now { border: 2.5px solid var(--ink); background: rgba(26, 21, 18, .1); }
+
+/* 오른쪽: 설정 */
+.set-row { display: flex; align-items: center; justify-content: space-between; height: 36px; padding: 0 12px; font-size: 17px; font-weight: 500; white-space: nowrap; }
+.set-row b { font-family: var(--f-display); font-weight: 400; }
+.stepper { display: flex; align-items: center; gap: 4px; }
+.stepper button { width: 30px; height: 28px; padding: 0; background: var(--cream); border: 2px solid var(--ink); border-radius: 6px; font-weight: 700; font-size: 18px; line-height: 1; }
+.stepper output { min-width: 66px; text-align: center; font-family: var(--f-display); font-size: 21px; }
+.chips { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 6px 12px; }
+.chip { padding: 5px 4px; background: var(--cream); border: 2px solid var(--ink); border-radius: 8px; font-size: 15px; font-weight: 700; white-space: nowrap; }
+.chip.on { background: var(--ink); color: var(--paper); }
+.actions { display: flex; gap: 6px; padding: 4px 12px 10px; }
+.actions button { flex: 1; padding: 5px 2px; background: var(--paper-2); border: 2px solid var(--ink); border-radius: 8px; font-size: 14px; font-weight: 700; white-space: nowrap; }
+.actions button.off { text-decoration: line-through; opacity: .6; }
+
+/* ---------- 하단 ---------- */
+.logbar {
+  position: relative; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 20px;
+  padding: 0 20px; background: #15100c; color: var(--paper); border-top: 3px solid #000;
+  font-family: var(--f-body); font-weight: 700; font-size: 21px; white-space: nowrap;
+}
+.credit { flex: none; font-family: var(--f-ui); font-weight: 400; font-size: 12px; opacity: .5; }
+
+/* ---------- 연출 레이어 ---------- */
+#fx { position: absolute; inset: 0; z-index: 10; overflow: hidden; pointer-events: none; }   /* 항상 본문 카드들 위 */
+
+.fx-flash { position: absolute; inset: 0; background: #fff; opacity: 0; }
+.fx-dim {
+  position: absolute; inset: 0; visibility: hidden;
+  background: radial-gradient(ellipse at 50% 46%, rgba(12, 5, 3, .66), rgba(4, 2, 1, .94));
+}
+.fx-lines {
+  position: absolute; inset: 0; visibility: hidden;
+  background:
+    repeating-conic-gradient(from var(--a) at 50% 46%, rgba(255, 248, 230, .95) 0deg .45deg, transparent .65deg 4.3deg, rgba(255, 248, 230, .8) 4.5deg 4.9deg, transparent 5.1deg 11deg),
+    repeating-conic-gradient(from calc(var(--a) * -1.7) at 50% 46%, rgba(0, 0, 0, .75) 0deg .5deg, transparent .7deg 7deg);
+  -webkit-mask-image: radial-gradient(ellipse 62% 64% at 50% 46%, transparent 40%, #000 80%);
+          mask-image: radial-gradient(ellipse 62% 64% at 50% 46%, transparent 40%, #000 80%);
+}
+#stage[data-fx] .fx-lines { animation: flick .24s steps(3) infinite; }
+@keyframes flick { to { --a: 11deg; } }
+
+/* 컷인 띠 */
+.fx-cutin {
+  position: absolute; left: -70px; right: -70px; top: 196px; height: 300px; visibility: hidden;
+  background: #060403; clip-path: polygon(0 15%, 100% 0, 100% 85%, 0 100%);
+}
+.fx-cutin .inner {
+  position: absolute; inset: 11px 0; overflow: hidden; clip-path: polygon(0 15%, 100% 0, 100% 85%, 0 100%);
+  background: linear-gradient(90deg, #2a0906, #8a1c11 45%, #2a0906);
+}
+.fx-cutin .slot { position: absolute; inset: 0; background: none; --pos: 50% 43%; }
+.fx-cutin .streaks {
+  position: absolute; inset: 0 -320px; pointer-events: none; mix-blend-mode: screen;
+  background: repeating-linear-gradient(90deg, transparent 0 70px, rgba(255, 240, 220, .2) 70px 74px, transparent 74px 190px, rgba(255, 240, 220, .1) 190px 198px, transparent 198px 320px);
+}
+#stage[data-fx] .fx-cutin .streaks { animation: streak .32s linear infinite; }
+@keyframes streak { to { transform: translateX(-320px); } }
+
+/* 내려찍는 글씨 */
+.fx-slam { position: absolute; left: 0; right: 0; top: 470px; height: 330px; visibility: hidden; text-align: center; }
+.fx-slam .brush {
+  position: absolute; left: 240px; top: 26px; width: 1120px; height: 196px; background: #0b0705;
+  border-radius: 90px 34px 100px 44px; transform: rotate(-5deg) skewX(-12deg); filter: url(#rough);
+}
+.fx-slam .splat { position: absolute; background: #0b0705; border-radius: 47% 53% 60% 40% / 55% 42% 58% 45%; filter: url(#rough); }
+.fx-slam .s1 { left: 150px; top: 150px; width: 110px; height: 78px; }
+.fx-slam .s2 { right: 170px; top: 10px; width: 84px; height: 62px; }
+.fx-slam .big {
+  position: relative; display: inline-block; transform: rotate(-5deg);
+  font-family: var(--f-display); font-weight: 400; font-size: 188px; line-height: 1.22; letter-spacing: 4px; color: #ff3b22;
+  -webkit-text-stroke: 12px var(--cream); paint-order: stroke fill;
+  text-shadow: 0 10px 0 rgba(0, 0, 0, .55);
+}
+.fx-slam .sub {
+  position: relative; display: table; margin: 2px auto 0; padding: 2px 30px 8px; transform: rotate(-5deg);
+  background: #0b0705; border-radius: 10px 26px 12px 30px;
+  font-family: var(--f-brush); font-size: 60px; line-height: 1; color: var(--cream);
+}
+
+/* 날아오는 쿠나이 */
+#flyKunai {
+  position: absolute; left: 0; top: 0; width: 300px; height: 60px; visibility: hidden;
+  transform-origin: 100% 50%; filter: drop-shadow(0 10px 8px rgba(0, 0, 0, .55));
+}
+
+/* 결과 화면 */
+.fx-end { position: absolute; inset: 0; overflow: hidden; visibility: hidden; color: var(--cream); }
+#stage[data-end] .fx-end { visibility: visible; pointer-events: auto; }
+#stage[data-end="fail"] .fx-end { background: radial-gradient(ellipse at 62% 38%, #5a120b 0, #1c0705 55%, #050201 100%); }
+#stage[data-end="pass"] .fx-end { background: radial-gradient(ellipse at 62% 38%, #fff6da 0, #ecd9a4 55%, #b89a55 100%); color: var(--ink); }
+.rays { position: absolute; inset: -45%; animation: spin 90s linear infinite; background: repeating-conic-gradient(from 0deg at 50% 50%, rgba(0, 0, 0, .3) 0 4deg, transparent 4deg 11deg); }
+#stage[data-end="pass"] .rays { background: repeating-conic-gradient(from 0deg at 50% 50%, rgba(255, 255, 255, .55) 0 5deg, transparent 5deg 12deg); }
+@keyframes spin { to { transform: rotate(360deg); } }
+.photo {
+  position: absolute; left: 92px; top: 112px; width: 468px; height: 351px; display: none;
+  border: 10px solid #fbf6e9; box-shadow: 0 18px 36px rgba(0, 0, 0, .6); transform: rotate(-3deg); --pos: 50% 40%;
+}
+#stage[data-end="fail"] .photo-fail, #stage[data-end="pass"] .photo-pass { display: block; }
+.end-paper {
+  position: absolute; left: 640px; top: 86px; width: 830px; height: 424px; transform: rotate(2.5deg);
+  background: repeating-linear-gradient(transparent 0 41px, rgba(70, 100, 150, .15) 41px 42px), #fffdf4;
+  border: 3px solid var(--ink); box-shadow: 0 18px 36px rgba(0, 0, 0, .5);
+}
+.end-paper .no { position: absolute; left: 22px; top: 10px; font-family: var(--f-body); font-weight: 700; font-size: 22px; color: #5b4c3a; }
+.stamp-wrap { position: absolute; left: 50%; top: 53%; transform: translate(-50%, -50%) rotate(-9deg); }
+.stamp {
+  padding: 0 34px 14px; border: 16px solid currentColor; border-radius: 22px; color: #d92f1a;
+  font-family: var(--f-kanji); font-size: 236px; line-height: 1.14; white-space: nowrap; filter: url(#stamp);
+}
+.end-l1 {
+  position: absolute; left: 0; right: 0; top: 548px; margin: 0; text-align: center;
+  font-family: var(--f-display); font-size: 90px; line-height: 1.1; text-shadow: 0 6px 0 rgba(0, 0, 0, .55);
+}
+#stage[data-end="pass"] .end-l1 { text-shadow: none; }
+.end-l2 { position: absolute; left: 0; right: 0; top: 662px; margin: 0; text-align: center; font-family: var(--f-body); font-weight: 700; font-size: 36px; color: var(--amber); }
+#stage[data-end="pass"] .end-l2 { color: var(--red-d); }
+.mates { position: absolute; left: 0; right: 0; top: 730px; display: none; justify-content: center; gap: 110px; }
+#stage[data-end="fail"] .mates { display: flex; }
+.mate { position: relative; padding: 3px 22px 5px; background: #fbf6e9; color: var(--ink); border: 3px solid var(--ink); border-radius: 8px; font-family: var(--f-display); font-size: 27px; }
+.mate i {
+  position: absolute; right: -74px; top: -12px; padding: 0 6px 2px; transform: rotate(-14deg);
+  font-style: normal; font-family: var(--f-kanji); font-size: 25px; line-height: 1.15; color: #d92f1a;
+  border: 4px solid currentColor; border-radius: 6px; background: rgba(255, 253, 244, .9);
+}
+.end-stats { position: absolute; left: 0; right: 0; top: 798px; margin: 0; text-align: center; font-size: 20px; opacity: .8; }
+.end-again { position: absolute; left: 0; right: 0; top: 840px; margin: 0; text-align: center; font-size: 23px; font-weight: 700; }
+.end-again kbd { font-size: .75em; }
+
+/* 시작 화면 */
+.fx-title {
+  position: absolute; inset: 0; display: none; place-items: center; pointer-events: auto;
+  background: radial-gradient(ellipse at 50% 40%, rgba(20, 12, 7, .72), rgba(5, 3, 2, .95));
+}
+#stage[data-phase="title"] .fx-title { display: grid; }
+.scroll {
+  position: relative; width: 940px; padding: 30px 56px 24px; text-align: center;
+  background: linear-gradient(180deg, #f7eed7, #e9dcba); border-left: 4px solid var(--ink); border-right: 4px solid var(--ink);
+  box-shadow: 0 30px 60px rgba(0, 0, 0, .6);
+}
+.scroll::before, .scroll::after {
+  content: ""; position: absolute; left: -26px; right: -26px; height: 30px;
+  background: linear-gradient(#a57a4d, #5a3f29 55%, #2f2015); border: 3px solid var(--ink); border-radius: 15px;
+}
+.scroll::before { top: -22px; }
+.scroll::after { bottom: -22px; }
+.eyebrow { margin: 0; font-family: var(--f-display); font-size: 30px; letter-spacing: 6px; color: var(--red-d); }
+.scroll h1 { margin: 2px 0 0; font-family: var(--f-display); font-weight: 400; font-size: 104px; line-height: 1.05; letter-spacing: 2px; }
+.by { margin: 0; font-family: var(--f-body); font-size: 24px; }
+.by b { margin-left: 8px; font-family: var(--f-brush); font-weight: 400; font-size: 40px; color: var(--red-d); }
+.rules {
+  max-width: 790px; margin: 14px auto 6px; padding: 12px 22px; list-style: none; text-align: left;
+  border-top: 3px double var(--ink); border-bottom: 3px double var(--ink);
+  font-family: var(--f-body); font-weight: 700; font-size: 28px; line-height: 1.5;
+}
+.rules li b { display: inline-block; width: 46px; font-family: var(--f-kanji); font-weight: 400; font-size: 30px; color: var(--red); }
+.rules em { padding: 0 3px; font-style: normal; font-family: var(--f-display); font-size: 34px; color: var(--red); }
+.tagline { margin: 12px 0 14px; font-family: var(--f-brush); font-size: 52px; line-height: 1.02; }
+.who { display: flex; justify-content: center; gap: 8px; margin-bottom: 14px; }
+.who .chip { padding: 7px 14px; font-size: 18px; }
+.start {
+  padding: 8px 40px 12px; background: var(--red); color: var(--cream); border: 4px solid var(--ink); border-radius: 14px;
+  box-shadow: 0 7px 0 var(--ink); font-family: var(--f-display); font-size: 44px;
+}
+.start:active { transform: translateY(5px); box-shadow: 0 2px 0 var(--ink); }
+.keys { margin: 16px 0 0; font-size: 15px; opacity: .6; }
+
+/* 시작 화면에 핀으로 꽂은 사진 (스틸이 있을 때만 보인다) */
+.pin {
+  position: absolute; display: none; width: 262px; padding: 9px 9px 6px; overflow: visible;
+  background: #fbf6e9; box-shadow: 0 12px 24px rgba(0, 0, 0, .55);
+}
+.pin.has-art { display: block; }
+.pin > img { position: static; width: 100%; height: auto; aspect-ratio: 4 / 3; }
+.pin figcaption { padding-top: 5px; text-align: center; font-family: var(--f-brush); font-size: 27px; line-height: 1.1; color: var(--ink); }
+.pin::before {
+  content: ""; position: absolute; left: 50%; top: -10px; width: 18px; height: 18px; margin-left: -9px; border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, #ff7a5c, #8f1d12); box-shadow: 0 3px 4px rgba(0, 0, 0, .5);
+}
+.pin-a { left: 26px; top: 90px; transform: rotate(-5deg); --pos: 50% 50%; }
+.pin-b { left: 40px; top: 496px; transform: rotate(4deg); --pos: 50% 30%; }
+.pin-c { right: 40px; top: 98px; transform: rotate(5deg); --pos: 50% 40%; }
+.pin-d { right: 26px; top: 504px; transform: rotate(-4deg); --pos: 50% 30%; }
+
+@media (prefers-reduced-motion: reduce) {
+  .rays, #stage[data-fx] .fx-lines, #stage[data-fx] .fx-cutin .streaks { animation: none; }
+}

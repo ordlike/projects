@@ -43,4 +43,23 @@ python benchmark_spatial.py SESSION_FOLDER spatial_results.json
 python benchmark_sustained.py SESSION_FOLDER --output sustained_results.json
 ```
 
+## C–D 전용 분석
+
+C와 D에서 행렬을 보는 동안의 EEG로 조건을 분류한다. `windows_manifest.csv`와 `events.csv`의 표본 번호를 사용해 선지와 음성 전에 끝나는 창만 사용한다. 0.5–30 Hz 대역통과와 60 Hz 노치를 인과적으로 적용한다. 장치 품질 플래그가 있거나 평평한 채널이 들어 있는 창은 제외하고, 진폭 상한은 해제했다. 표준화와 Shrinkage LDA는 각 학습 분할에서 적합한다.
+
+| 모델 이름 | 특징 | 블록 1–2 교차검증 균형 정확도 | 블록 3–4 정확도 | 블록 3–4 균형 정확도 |
+|---|---|---:|---:|---:|
+| **0–2 s CAR relative-power LDA** | 8채널 공통 평균 참조, 0.5초 Welch, 1–30 Hz 전체 파워 대비 theta·alpha | 87.5% | 13/15 (86.7%) | 87.5% |
+| **2–4 s Fz/PO8 band-power LDA** | Fz·PO8, 1초 Welch, 1–4·4–8·8–12·12–18·18–30 Hz 절대 파워 | 56.3% | 14/15 (93.3%) | 93.8% |
+
+두 모델 모두 Hamming 창과 50% 중첩을 사용하고 파워를 로그 변환한다. 0–2초 모델은 각 창 길이의 후보를 학습 블록에서 고른 뒤 평가 블록을 비교하는 과정에서 발견했다. Fz·PO8 모델은 평가 블록의 점수를 직접 비교해 고른 탐색 조합이다. 두 점수의 재현성은 새 세션에서 설정을 고정해 평가한다.
+
+두 모델을 함께 실행하거나, 새 세션에서 특정 조합을 고정해 실행할 수 있다.
+
+```text
+python benchmark_cd_preanswer.py SESSION_FOLDER cd_results.json
+python benchmark_cd_preanswer.py SESSION_FOLDER cd_early.json --model early-car-relative-power-lda
+python benchmark_cd_preanswer.py SESSION_FOLDER cd_late.json --model late-fz-po8-band-power-lda
+```
+
 분류 방법 문헌 · [EEG 블록 단위 검증](https://pmc.ncbi.nlm.nih.gov/articles/PMC10346713/) · [공분산 기반 EEG 분류](https://pubmed.ncbi.nlm.nih.gov/22010143/)

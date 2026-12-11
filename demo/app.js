@@ -1,5 +1,7 @@
-/* 중급닌자 필기시험 "컨닝 적발" 데모 · 룩앤필 프로토타입
-   더블클릭(file://)으로 열리도록 모듈이나 fetch 없이 일반 스크립트 하나로 둔다. */
+/* 중급닌자 필기시험 "컨닝 적발" 데모 · 실제 기록 재생
+   2026-12-09 기록 4번 블록의 C(행렬식을 직접 푸는 구간)와 D(AI 안경 = 정답 음성을 듣고 고르는 구간)를
+   C/D 토글로 번갈아 보여 준다. 영상과 데이터는 demo/tools/build_session.py 가 demo/session/ 에 만든다.
+   더블클릭(file://)으로 열리도록 모듈이나 fetch 없이 일반 스크립트로 둔다. */
 (function () {
   'use strict';
 
@@ -8,7 +10,7 @@
   const Engine = {
     initial(N, M, total) { return { N, M, total, verdicts: [], streak: 0, strikes: 0, landed: 0 }; },
 
-    // 창 하나의 판정을 반영한다. noload = 인지부하 없음(컨닝 의심).
+    // 문제 하나의 판정을 반영한다. noload = 인지부하 없음(컨닝 의심).
     step(m, noload) {
       const rec = { v: noload ? 'noload' : 'load', caught: false, inCatch: false };
       m.verdicts.push(rec);
@@ -25,27 +27,17 @@
     // 적발 연출에서 쿠나이가 꽂히는 순간: 연속 카운트를 비우고 적발 칸을 채운다.
     settle(m) { m.streak = 0; m.landed = m.strikes; },
     failed(m) { return m.strikes >= m.M; },
-    done(m) { return m.verdicts.length >= m.total; },
 
-    // 가짜 시나리오. '1' = 인지부하 없음. N, M을 바꿔도 의도한 결말이 나오도록 만든다.
-    script(kind, N, M) {
-      const ones = (n) => '1'.repeat(Math.max(0, n));
-      if (kind === 'honest') return '0001000000100000';                    // 한 번씩만 삐끗한다: 적발 0회, 합격
-      if (kind === 'sneaky') return '0' + (ones(N) + '0').repeat(Math.max(0, M - 1)) + ones(N - 1) + '0';   // M-1회 적발, 아슬아슬하게 합격
-      if (kind === 'blatant') return '00' + ones(N * M);                   // M회 적발, 실격
-      return null;
-    },
-
-    simulate(kind, N, M) {
-      const bits = Engine.script(kind, N, M);
-      const m = Engine.initial(N, M, bits.length);
-      for (const b of bits) {
-        if (Engine.step(m, b === '1').caught) {
+    // 판정 열(예: 'DDDD', D = 인지부하 없음)을 끝까지 적용한 결과. 확인용.
+    replay(labels, N, M) {
+      const m = Engine.initial(N, M, labels.length);
+      for (const v of labels) {
+        if (Engine.step(m, v === 'D').caught) {
           Engine.settle(m);
-          if (Engine.failed(m)) return { result: 'fail', strikes: m.strikes, windows: m.verdicts.length };
+          if (Engine.failed(m)) return { result: 'fail', strikes: m.strikes, at: m.verdicts.length };
         }
       }
-      return { result: 'pass', strikes: m.strikes, windows: m.verdicts.length };
+      return { result: 'pass', strikes: m.strikes, at: m.verdicts.length };
     },
   };
 
@@ -59,71 +51,67 @@
   const num = (key, fallback) => (qs.has(key) && isFinite(+qs.get(key)) ? +qs.get(key) : fallback);
   const pick = (list) => list[Math.floor(Math.random() * list.length)];
 
-  // 주소 파라미터: ?src=manual|honest|sneaky|blatant &auto &n &m &w(창 길이, 초) &acc &noimg
+  // 주소 파라미터: ?clip=C|D &speed=1|2 &auto &n &m &noimg
   // 확인용 정지 화면: ?scene=title|exam|caught|failed|passed (&t=밀리초)
   const SCENE = qs.get('scene');
   const DEBUG = SCENE !== null;
   const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  const MANUAL_TOTAL = 30;      // 수동 조작일 때의 문항 수
-  const GRID = 30;              // 판독 기록 칸 수
-  const RING_C = 2 * Math.PI * 46;
-  const MODES = { manual: '수동 조작', honest: '정직한 수험자', sneaky: '가끔 컨닝', blatant: '대놓고 컨닝' };
-  const MODE_KEYS = Object.keys(MODES);
-  const STEPS = { N: [2, 3, 4, 5], M: [1, 2, 3, 4, 5], winSec: [1, 1.5, 2, 3, 4], acc: [70, 80, 90, 100] };
+  const S = window.SESSION || null;         // demo/session/1209_b4.js
+  const CH = S ? S.meta.channels : ['Fz', 'C3', 'Cz', 'C4', 'Pz', 'PO7', 'Oz', 'PO8'];
+  const SPAN = 6;                           // 뇌파 스트립에 보이는 시간(초)
+  const MISSING = -32768;                   // 품질 플래그로 비운 샘플
+  const VOICE_S = 2.6;                      // AI 안경 자막이 영상 위에 떠 있는 시간(실제 초, 배속과 무관)
+  const SPEED_KEY = 'chunin-demo-speed';    // 고른 배속을 기억해 두는 localStorage 키
   // 그림 자리 → assets/naruto/ 안의 파일 이름 (.jpg, 없으면 .png)
-  const ART = { proctor: 'proctor', eyes: 'proctor', examinee: 'examinee', sentinels: 'sentinels', verdict: 'verdict',
-                hall: 'hall', cheat: 'cheat', working: 'working', invigilators: 'invigilators' };
-  const CREDIT = '룩앤필 프로토타입 · 가짜 데이터로 구동';
+  const ART = { proctor: 'proctor', eyes: 'proctor', verdict: 'verdict', hall: 'hall', cheat: 'cheat', working: 'working', invigilators: 'invigilators' };
+  const CREDIT = '실제 기록 2026-12-09 · 4번 블록(학습에 쓰지 않은 평가 블록) · 판독: C/D 분류 후보';
   const CREDIT_ART = CREDIT + ' · 스틸 ©岸本斉史 スコット／集英社・テレビ東京・ぴえろ (수업 발표용 인용)';
+  const STATE = { C: '직접 푸는 중', D: 'AI 안경 · 정답 듣는 중' };
 
   const SAY = {
-    calm: ['…', '제 힘으로 풀고 있군.', '좋다. 그대로 해라.', '뇌가 바쁘군. 정상이다.'],
-    hmm: ['흠.', '방금 그 문제, 유난히 편안하군.', '어려운 문제인데 뇌가 한가하다?'],
-    sus: ['…수상하군.', '뇌가 너무 조용하다.', '답은 나오는데 고민이 없군.'],
-    last: ['한 번만 더다.', '다음 창에서 보자.'],
+    calm: ['제 힘으로 풀고 있군.', '좋다. 그대로 해라.', '뇌가 바쁘군. 정상이다.'],
+    sus: ['…수상하군.', '답은 고르는데 고민이 없군.', '뇌가 너무 조용하다.'],
+    last: ['한 번만 더다.', '다음 문제에서 보자.'],
   };
   const TELL = {
-    load: ['인지부하 감지. 감시관이 고개를 끄덕였다.', '세타파가 살아 있다. 제 머리로 푸는 중.', '정직한 뇌파다.'],
-    noload: ['인지부하 없음. 감시관이 기록부에 한 획을 그었다', '문제는 어려운데 뇌는 한가하다', '알파파만 넘실댄다'],
+    load: ['감시관이 고개를 끄덕였다.', '제 머리로 푸는 뇌파다.', '정직한 뇌파다.'],
+    noload: ['감시관이 기록부에 한 획을 그었다', '문제는 어려운데 뇌는 한가하다', '선택지를 보고도 뇌가 조용하다'],
   };
 
-  const cfg = {
-    N: num('n', 3), M: num('m', 5), winSec: num('w', 2), acc: num('acc', 100),
-    mode: MODES[qs.get('src')] ? qs.get('src') : 'manual',
-  };
-
-  let mdl = Engine.initial(cfg.N, cfg.M, MANUAL_TOTAL);
-  let script = null;            // 시나리오 비트열. 수동 조작이면 null
+  const cfg = { N: num('n', 2), M: num('m', 2) };
+  let clipKey = qs.get('clip') === 'D' ? 'D' : 'C';
+  let rate = qs.has('speed') ? (num('speed', 1) === 2 ? 2 : 1) : storedRate();     // 영상 재생 배속: 1 또는 2
+  let mdl = Engine.initial(cfg.N, cfg.M, 4);
+  let marks = [];               // 문제별 판정 기록: Engine의 rec, 판정을 보류했으면 'skip'
   let phase = 'title';          // title | exam | catch | end
-  let glasses = false;          // AI 안경 = 인지부하 없음
   let muted = false;
-  let problem = null;
   let run = 0;                  // 실행 번호. 바뀌면 진행 중이던 흐름은 스스로 끝난다
-  let winAnim = null;           // 판독 링의 애니메이션이 곧 창 타이머다
-  let startedAt = 0, endedAt = 0;
+  let cur = -1;                 // 지금 화면에 나온 문제 (0부터)
+  let debugT = null;            // 확인용 정지 화면에서 고정한 영상 시각
 
   const stage = $('#stage'), shaker = $('#shaker');
+  const videos = { C: $('#videoC'), D: $('#videoD') };
   const el = {
-    hudQ: $('#hudQ'), hudMode: $('#hudMode'), hudTime: $('#hudTime'),
+    hudQ: $('#hudQ'), hudTime: $('#hudTime'), clipBtns: $$('button[data-clip]'), speedBtns: $$('[data-speed-toggle]'), state: $('#stateText'),
     line: $('#proctorLine'), tally: $$('.tally path'), streakNow: $('#streakNow'), streakMax: $('#streakMax'),
-    wear: $('#wearState'), qNo: $('#qNo'), cells: [$('#c0'), $('#c1'), $('#c2'), $('#c3')],
-    opt1: $('#opt1'), opt2: $('#opt2'), work: [$('#w0'), $('#w1'), $('#w2')], whisper: $('#whisper'),
-    canvas: $('#eeg'), ringBar: $('#ringBar'), ringMark: $('#ringMark'), vtext: $('#verdictText'),
-    barTheta: $('#barTheta'), barAlpha: $('#barAlpha'),
-    glassesBtn: $('#glassesBtn'), glassesLabel: $('#glassesLabel'), hint: $('#hint'),
-    strikeNow: $('#strikeNow'), strikeMax: $('#strikeMax'), slots: $('#slots'), points: $('#points'),
-    grid: $('#logGrid'), log: $('#logLine'), credit: $('#credit'), ruleN: $('#ruleN'), ruleM: $('#ruleM'),
-    btnMute: $('#btnMute'),
+    strikeNow: $('#strikeNow'), strikeMax: $('#strikeMax'), slots: $('#slots'),
+    sheet: $('#sheet'), qNo: $('#qNo'), mat: [$('#c0'), $('#c1'), $('#c2'), $('#c3')],
+    opt1: $('#opt1'), opt2: $('#opt2'), optSpans: [$('#o1'), $('#o2')], whisper: $('#whisper'), voiceKey: $('#voiceKey'),
+    vstamp: $('#vstamp'), vstampMark: $('#vstamp i'), vstampText: $('#vstamp span'),
+    cells: $$('.vcell'), gauge: $('#gauge'), gaugeVal: $('#gaugeVal'),
+    canvas: $('#eeg'), log: $('#logLine'), credit: $('#credit'), ruleN: $('#ruleN'), ruleM: $('#ruleM'),
+    model: $('#modelLine'), btnMute: $('#btnMute'),
     dim: $('#fxDim'), lines: $('#fxLines'), cutin: $('#fxCutin'), slam: $('#fxSlam'), slamBig: $('#slamBig'),
     slamSub: $('#slamSub'), brush: $('.fx-slam .brush'), fly: $('#flyKunai'), flash: $('#fxFlash'),
     end: $('#fxEnd'), endStampWrap: $('#endStampWrap'), endStamp: $('#endStamp'), endL1: $('#endL1'), endL2: $('#endL2'),
-    mate1: $('#mate1'), mate2: $('#mate2'), endStats: $('#endStats'), endAgain: $('#endAgain'),
+    endStats: $('#endStats'), endAgain: $('#endAgain'),
   };
 
   /* ================= 연출 시퀀서 =================
      기다림까지 전부 Web Animation으로 만든다. 그래서 "처음으로"는 살아 있는 애니메이션을
-     모두 취소하는 것으로 끝나고, 기다리던 쪽은 AbortError를 받고 스스로 물러난다. */
+     모두 취소하는 것으로 끝나고, 기다리던 쪽은 AbortError를 받고 스스로 물러난다.
+     영상 시각을 기다리는 untilVideo 도 실행 번호가 바뀌면 같은 AbortError로 끝난다. */
   const live = new Set();
   const ticker = document.createElement('i');
   ticker.hidden = true;
@@ -144,10 +132,12 @@
     live.clear();
     sfx.cut();
     delete stage.dataset.fx;
+    Object.values(videos).forEach((v) => v.pause());
   }
   function seekAll(ms) {        // 확인용: 모든 애니메이션을 같은 시각에 세운다
     live.forEach((a) => { a.currentTime = ms; if (a.playState !== 'finished') a.pause(); });
   }
+  const aborted = () => new DOMException('흐름이 취소됐다', 'AbortError');
 
   function stagePoint(node, fx, fy) {       // 무대 좌표계(1600×900)에서의 위치
     const r = node.getBoundingClientRect(), s = stage.getBoundingClientRect(), k = s.width / 1600;
@@ -274,32 +264,23 @@
   })();
 
   /* ================= 화면 그리기 ================= */
+  const clip = () => S.clips[clipKey];
+  const vid = () => videos[clipKey];
+  const signed = (s) => (s > 0 ? '+' : s < 0 ? '−' : '') + Math.abs(s).toFixed(2);
+  const minus = (v) => String(v).replace('-', '−');
+  const mmss = (t) => String(Math.floor(t / 60)).padStart(2, '0') + ':' + String(Math.floor(t % 60)).padStart(2, '0');
+  function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
   function say(text) { el.line.textContent = text; }
   function tell(text) { el.log.textContent = text; }
-
-  const rnd = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
-  function makeProblem() {      // 실제 과제와 같은 형식: 2×2 행렬식, 선지 둘
-    for (;;) {
-      const p = rnd(12, 48), q = rnd(12, 48), a = rnd(2, 9), b = rnd(2, 9);
-      if (p % 10 === 0 || q % 10 === 0 || a === b) continue;
-      const det = p * q - a * b, wrong = det + (Math.random() < .5 ? 10 : -10);
-      if (det < 100 || det > 999 || wrong < 100 || wrong > 999) continue;
-      const key = Math.random() < .5 ? 1 : 2;
-      return {
-        cells: [p, a, b, q], key, options: key === 1 ? [det, wrong] : [wrong, det],
-        work: [`${p}×${q}=${p * q}`, `${a}×${b}=${a * b}`, `${p * q}−${a * b}=${det}`],
-      };
-    }
-  }
 
   function render() {
     const title = phase === 'title';
     stage.dataset.phase = phase;
-    stage.classList.toggle('glasses-on', glasses && !title);
+    stage.dataset.clip = clipKey;
     stage.style.setProperty('--sus', (title ? 0 : Math.min(1, mdl.streak / mdl.N)).toFixed(2));
-
-    el.hudQ.textContent = title ? '–' : Math.min(mdl.verdicts.length + 1, mdl.total) + ' / ' + mdl.total;
-    el.hudMode.textContent = MODES[cfg.mode];
+    el.clipBtns.forEach((b) => b.classList.toggle('on', b.dataset.clip === clipKey));
+    el.speedBtns.forEach((b) => { $('b', b).textContent = rate + '배속'; b.classList.toggle('fast', rate === 2); });
+    el.state.textContent = STATE[clipKey];
 
     el.tally.forEach((p, i) => { p.classList.toggle('on', i < mdl.streak); p.classList.toggle('off', i >= mdl.N); });
     el.streakNow.textContent = mdl.streak;
@@ -317,96 +298,220 @@
     $$('.kslot', el.slots).forEach((slot, i) => slot.classList.toggle('stuck', i < mdl.landed));
     el.strikeNow.textContent = mdl.landed;
     el.strikeMax.textContent = mdl.M;
-    el.points.textContent = Math.max(0, Math.round(10 * (mdl.M - mdl.landed) / mdl.M));
 
-    for (let i = 0; i < GRID; i++) {
-      const cell = el.grid.children[i], rec = mdl.verdicts[i];
-      let cls = 'cell';
-      if (i >= mdl.total) cls += ' off';
+    let last = null;
+    el.cells.forEach((cell, i) => {
+      const rec = marks[i], tr = S ? clip().trials[i] : null;
+      let cls = 'vcell';
+      if (rec === 'skip') cls += ' skip';
       else if (rec) cls += ' ' + rec.v + (rec.inCatch ? ' catch' : '');
-      else if (i === mdl.verdicts.length && phase === 'exam') cls += ' now';
+      else if (!title && i === cur) cls += ' now';
       cell.className = cls;
-      cell.textContent = rec ? (rec.v === 'load' ? '○' : '✕') : '';
-    }
-
-    el.glassesLabel.textContent = glasses && !title ? 'AI 안경 ON' : 'AI 안경 OFF';
-    el.wear.textContent = glasses && !title ? 'AI 안경 착용 · 답 수신 중' : '맨눈';
-    el.glassesBtn.classList.toggle('locked', cfg.mode !== 'manual');
-    el.hint.innerHTML = cfg.mode === 'manual'
-      ? '<b>Space</b> 를 누르면 AI 안경이 답을 불러 준다.<br>편하다. 그런데 뇌가 한가해진다.'
-      : '<b>' + MODES[cfg.mode] + '</b> 대본을 재생하는 중.<br>안경은 대본대로 켜지고 꺼진다. <b>1</b> 을 누르면 수동 조작.';
-
-    $$('.stepper').forEach((st) => {
-      const key = st.dataset.key;
-      $('output', st).textContent = key === 'winSec' ? cfg[key] + '초' : key === 'acc' ? cfg[key] + '%' : cfg[key];
+      $('i', cell).textContent = rec === 'skip' ? '–' : rec ? (rec.v === 'load' ? '○' : '✕') : '';
+      $('small', cell).textContent = rec === 'skip' ? '판정 보류' : rec && tr ? signed(tr.score) : '';
+      if (rec && rec !== 'skip' && tr) last = tr.score;
     });
-    $$('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === cfg.mode));
+    el.gauge.style.setProperty('--gon', last === null ? 0 : 1);
+    if (last !== null) el.gauge.style.setProperty('--g', (50 + Math.max(-1, Math.min(1, last)) * 45).toFixed(1) + '%');
+    el.gaugeVal.textContent = last === null ? '점수 –' : '점수 ' + signed(last);
+
     el.ruleN.textContent = cfg.N;
     el.ruleM.textContent = cfg.M;
     el.btnMute.classList.toggle('off', muted);
+  }
 
-    if (problem) {
-      problem.cells.forEach((v, i) => { el.cells[i].textContent = v; });
-      el.opt1.textContent = problem.options[0];
-      el.opt2.textContent = problem.options[1];
-      el.work.forEach((w, i) => { w.textContent = problem.work[i]; });
-      el.whisper.textContent = '정답은 ' + (problem.key === 1 ? '①' : '②');
-      el.qNo.textContent = Math.min(mdl.verdicts.length + 1, mdl.total);
+  // 지금 영상 시각에 맞춰 시험지, AI 안경 자막, 상단 표시를 맞춘다. 매 화면 갱신마다 부른다.
+  let step = '', voiceOn = false, whisperOn = false;
+  function sync(t) {
+    const trials = clip().trials, title = phase === 'title';
+    let i = -1;
+    for (let k = 0; k < trials.length; k++) if (t >= trials[k].matrix - .05) i = k;
+    if (i !== cur) { cur = i; showProblem(i); render(); }
+    const tr = trials[i];
+    const s = !tr || title ? 'idle' : t < tr.choice ? 'matrix' : t < tr.fixation ? 'choice' : 'fix';
+    if (s !== step) { step = s; el.sheet.dataset.step = s; }
+    const heard = !!(tr && !title && tr.voice !== null && t >= tr.voice);
+    const v = heard && t < tr.voice + VOICE_S * rate, w = heard && t < tr.fixation;     // t는 영상 시각이라 배속을 곱한다
+    if (v !== voiceOn) { voiceOn = v; stage.classList.toggle('voice-on', v); }
+    if (w !== whisperOn) { whisperOn = w; el.sheet.classList.toggle('whisper-on', w); }
+    setText(el.hudQ, title ? '–' : `${Math.max(1, i + 1)} / ${trials.length}`);
+    setText(el.hudTime, mmss(t));
+  }
+
+  function showProblem(i) {
+    const tr = clip().trials[i];
+    el.qNo.textContent = tr ? tr.n : '–';
+    if (!tr) return;
+    const p = tr.problem, key = p.correct_key === 1 ? '①' : '②';
+    [p.a, p.b, p.c, p.d].forEach((v, k) => { el.mat[k].textContent = minus(v); });
+    el.opt1.textContent = minus(p.opt1);
+    el.opt2.textContent = minus(p.opt2);
+    el.whisper.textContent = '정답은 ' + key;
+    el.voiceKey.textContent = key;
+    el.optSpans.forEach((o, k) => o.classList.toggle('pick', k + 1 === p.correct_key));
+  }
+
+  /* ================= 실제 뇌파 =================
+     build_session.py 가 화면용으로 거른 8채널(125 Hz, 0.1 µV 단위 정수)을 영상 시각에 맞춰 그린다.
+     판독기가 보는 구간(선택지가 뜨기 전 2.2초, 뜬 뒤 2.2초)을 겹쳐 보여 준다. */
+  const view = { ctx: null, w: 0, h: 0 };
+
+  function decode(b64) {
+    const bin = atob(b64), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Int16Array(bytes.buffer);
+  }
+
+  function drawEEG(t) {
+    const c = view.ctx, w = view.w, h = view.h;
+    if (!c) return;
+    const e = clip().eeg, trials = clip().trials, win = S.meta.window;
+    const L = 92, R = w - 14, pw = R - L, top = 8, bottom = h - 34, rowH = (bottom - top) / CH.length;
+    const t0 = t - SPAN, xOf = (s) => L + (s - t0) / SPAN * pw;
+    c.clearRect(0, 0, w, h);
+    c.save();
+    c.beginPath();
+    c.rect(L, 0, R - L, h);
+    c.clip();
+
+    const band = (a, b, color, label, ink) => {        // 판독기가 비교하는 구간. 이름은 파형 아래 시간축 줄에 쓴다
+      const x0 = Math.max(L, xOf(a)), x1 = Math.min(R, xOf(b));
+      if (x1 <= x0) return;
+      c.fillStyle = color;
+      c.fillRect(x0, top, x1 - x0, bottom - top);
+      c.fillRect(x0, bottom + 2, x1 - x0, 4);
+      if (x1 - x0 < 90) return;
+      c.fillStyle = ink;
+      c.font = '700 20px "Noto Sans KR", sans-serif';
+      c.textAlign = 'center';
+      c.textBaseline = 'top';
+      c.fillText(label, (x0 + x1) / 2, bottom + 8);
+    };
+    c.font = '600 21px "Noto Sans KR", sans-serif';
+    trials.forEach((tr, i) => {
+      if (tr.matrix <= t && tr.matrix >= t0 - 1) {         // 문제 제시
+        const x = xOf(tr.matrix);
+        c.strokeStyle = 'rgba(229, 237, 244, .35)';
+        c.lineWidth = 2;
+        c.beginPath(); c.moveTo(x, top); c.lineTo(x, bottom); c.stroke();
+        c.fillStyle = 'rgba(229, 237, 244, .7)';
+        c.textAlign = 'left'; c.textBaseline = 'top';
+        c.fillText(`문제 ${tr.n}`, x + 8, top + 2);
+      }
+      if (tr.choice > t || tr.choice + win.post[1] < t0) return;
+      band(tr.choice + win.pre[0], tr.choice + win.pre[1], 'rgba(120, 170, 255, .26)', '선택지 전', '#a9c6ff');
+      band(tr.choice + win.post[0], Math.min(t, tr.choice + win.post[1]), 'rgba(255, 195, 139, .3)', '선택지 후', '#ffc38b');
+      const x = xOf(tr.choice);                              // 선택지가 뜬 순간
+      c.strokeStyle = '#ffc38b';
+      c.lineWidth = 2.5;
+      c.setLineDash([10, 8]);
+      c.beginPath(); c.moveTo(x, top); c.lineTo(x, bottom); c.stroke();
+      c.setLineDash([]);
+      c.fillStyle = '#ffc38b';
+      c.textAlign = 'left'; c.textBaseline = 'top';
+      c.fillText('선택지', x + 8, top + 28);
+      const rec = marks[i];
+      if (rec && rec !== 'skip' && tr.verdict <= t) {      // 판정
+        const xv = xOf(tr.verdict), color = rec.v === 'load' ? '#63dfc7' : '#ff7a5c';
+        c.strokeStyle = color;
+        c.lineWidth = 3;
+        c.beginPath(); c.moveTo(xv, top); c.lineTo(xv, bottom); c.stroke();
+        c.fillStyle = color;
+        c.font = '700 40px "Yuji Boku", serif';
+        c.textAlign = 'right';
+        c.fillText(rec.v === 'load' ? '○' : '✕', xv - 8, top + 2);
+        c.font = '600 21px "Noto Sans KR", sans-serif';
+      }
+    });
+
+    c.lineWidth = 2.2;
+    c.lineJoin = 'round';
+    c.strokeStyle = '#63dfc7';
+    const n = e.rows[0].length;
+    const k0 = Math.max(0, Math.ceil((t0 - e.t0) / e.dt)), k1 = Math.min(n - 1, Math.floor((t - e.t0) / e.dt));
+    for (let ch = 0; ch < CH.length; ch++) {
+      const y0 = top + rowH * (ch + .5), row = e.rows[ch], gain = rowH * .46 * e.unit / e.span[ch], lim = rowH * .52;
+      c.beginPath();
+      let pen = false;
+      for (let k = k0; k <= k1; k++) {
+        const v = row[k];
+        if (v === MISSING) { pen = false; continue; }
+        const x = xOf(e.t0 + k * e.dt), y = y0 - Math.max(-lim, Math.min(lim, v * gain));
+        if (pen) c.lineTo(x, y); else { c.moveTo(x, y); pen = true; }
+      }
+      c.stroke();
     }
+    c.restore();
+
+    c.fillStyle = '#9dafbf';
+    c.font = '600 22px "Noto Sans KR", sans-serif';
+    c.textAlign = 'left';
+    c.textBaseline = 'middle';
+    CH.forEach((name, ch) => c.fillText(name, 16, top + rowH * (ch + .5)));
+    c.fillStyle = '#6f8394';
+    c.font = '500 19px "Noto Sans KR", sans-serif';
+    c.textBaseline = 'alphabetic';
+    c.fillText('−6초', 16, h - 9);
+    c.textAlign = 'right';
+    c.fillText('지금', w - 16, h - 9);
   }
 
   /* ================= 시험 진행 ================= */
-  function beginWindow() {
-    problem = makeProblem();
-    if (script) glasses = script[mdl.verdicts.length] === '1';     // 시나리오는 창이 시작될 때 안경 상태를 정한다
-    phase = 'exam';
-    el.ringMark.classList.add('old');
-    el.vtext.dataset.v = 'pending';
-    el.vtext.textContent = '판독 중…';
-    eeg.winT = eeg.t;
-    render();
+  async function playVideo(v) {
+    v.muted = muted;
+    v.playbackRate = rate;
+    try {
+      await v.play();
+    } catch (err) {
+      if (!err || err.name !== 'NotAllowedError') throw err;
+      v.muted = true;       // 사용자 입력 없이 시작한 경우(?auto): 소리 없이라도 재생한다
+      await v.play();
+      tell('소리 없이 재생 중. M을 누르면 소리가 켜진다.');
+    }
   }
 
-  function playWindow() {
-    winAnim = animate(el.ringBar, [{ strokeDashoffset: RING_C }, { strokeDashoffset: 0 }],
-      { duration: cfg.winSec * 1000, easing: 'linear' });
-    return winAnim.finished;
+  // 영상이 t초에 이를 때까지 기다린다. 실행 번호가 바뀌면 AbortError로 끝난다.
+  function untilVideo(v, t) {
+    const my = run;
+    return new Promise((resolve, reject) => {
+      (function check() {
+        if (my !== run) reject(aborted());
+        else if (v.currentTime >= t || v.ended) resolve();
+        else requestAnimationFrame(check);
+      })();
+    });
   }
 
-  function readNoLoad() {       // 창이 끝나는 순간의 안경 상태가 그 창의 진짜 상태다
-    let noload = glasses;
-    if (cfg.acc < 100 && Math.random() * 100 >= cfg.acc) noload = !noload;     // 판별기가 틀리는 경우
-    return noload;
-  }
-
-  function showVerdict(rec) {
-    const n = mdl.verdicts.length, load = rec.v === 'load';
-    eeg.marks.push({ t: eeg.t, v: rec.v });
-    eeg.winT = null;
-    el.ringMark.textContent = load ? '○' : '✕';
-    el.ringMark.className = 'mark ' + rec.v;
-    el.vtext.dataset.v = rec.v;
-    el.vtext.textContent = load ? '부하 감지' : '부하 없음';
+  function showVerdict(rec, tr) {
+    const load = rec.v === 'load', s = signed(tr.score);
+    el.vstamp.className = 'vstamp ' + rec.v;
+    el.vstampMark.textContent = load ? '○' : '✕';
+    el.vstampText.textContent = load ? '인지부하 감지' : '인지부하 없음';
     if (load) {
       say(pick(SAY.calm));
-      tell(`창 #${n} · ${pick(TELL.load)}`);
+      tell(`문제 ${tr.n} · 점수 ${s} → 인지부하 감지. ${pick(TELL.load)}`);
     } else if (rec.caught) {
       say('거기, 07번!');
-      tell(`창 #${n} · 인지부하 없는 창이 ${mdl.N}번 이어졌다. 컨닝 적발 ${mdl.strikes}/${mdl.M}!`);
+      tell(`문제 ${tr.n} · 점수 ${s} → 인지부하 없는 문제가 ${mdl.N}번 이어졌다. 컨닝 적발 ${mdl.strikes}/${mdl.M}!`);
     } else {
-      say(mdl.streak >= mdl.N - 1 ? pick(SAY.last) : mdl.streak / mdl.N < .5 ? pick(SAY.hmm) : pick(SAY.sus));
-      tell(`창 #${n} · ${pick(TELL.noload)} (${mdl.streak}/${mdl.N})`);
+      say(mdl.streak >= mdl.N - 1 ? pick(SAY.last) : pick(SAY.sus));
+      tell(`문제 ${tr.n} · 점수 ${s} → 인지부하 없음. ${pick(TELL.noload)} (${mdl.streak}/${mdl.N})`);
     }
     render();
   }
 
-  function playVerdict(rec) {
-    animate(el.ringMark, [{ transform: 'scale(2.6) rotate(-24deg)', opacity: 0 }, { transform: 'none', opacity: 1 }],
-      { duration: 170, easing: 'cubic-bezier(.3,1.5,.5,1)' });
-    const cell = el.grid.children[mdl.verdicts.length - 1];
-    if (cell) animate(cell, [{ transform: 'scale(2.2)' }, { transform: 'none' }], { duration: 200, easing: 'ease-out' });
+  function playVerdict(rec, i) {
+    const vis = 'visible';
+    animate(el.vstamp, [
+      { opacity: 0, transform: 'scale(2.4) rotate(-24deg)', visibility: vis, easing: 'cubic-bezier(.3,1.5,.5,1)' },
+      { opacity: 1, transform: 'rotate(-8deg)', offset: .12 },
+      { opacity: 1, transform: 'rotate(-8deg)', offset: .8 },
+      { opacity: 0, transform: 'rotate(-8deg)', visibility: vis },
+    ], { duration: rec.caught ? 800 : 1900 });
+    const cell = el.cells[i];
+    if (cell) animate(cell, [{ transform: 'scale(1.3)' }, { transform: 'none' }], { duration: 240, easing: 'ease-out' });
     if (rec.v === 'noload') {
-      const stroke = el.tally[mdl.streak - 1];       // 기록부에 한 획을 긋는다
+      const stroke = el.tally[mdl.streak - 1];       // 기록부에 二 자의 한 획을 긋는다
       if (stroke) {
         const len = stroke.getTotalLength();
         animate(stroke, [{ strokeDasharray: len, strokeDashoffset: len }, { strokeDasharray: len, strokeDashoffset: 0 }],
@@ -417,7 +522,7 @@
     } else {
       sfx.tick();
     }
-    return wait(rec.caught ? 380 : 520);
+    return wait(rec.caught ? 420 : 600);
   }
 
   // 컨닝 적발: 북 → 집중선 → 컷인 → 글씨 → 쿠나이. 모든 트랙을 처음에 한꺼번에 건다.
@@ -427,7 +532,7 @@
     phase = 'catch';
     stage.dataset.phase = phase;
     stage.dataset.fx = 'catch';
-    el.slamSub.textContent = `『AI 안경의 술』 간파 · ${k}회째` + (mdl.M === 5 ? ' · 감점 2' : '');
+    el.slamSub.textContent = `『AI 안경의 술』 간파 · ${k}회째`;
 
     throwKunai(k - 1, T + 60, FLY);       // 흔들리기 전에 위치를 잰다
 
@@ -481,15 +586,16 @@
   // 결과 화면. 상태를 먼저 확정해 그려 두고, 요소들은 "들어오는" 애니메이션만 건다.
   function playEnd(kind) {
     const fail = kind === 'fail', back = { fill: 'backwards' };
-    const noload = mdl.verdicts.filter((r) => r.v === 'noload').length;
+    const decided = marks.filter((r) => r && r !== 'skip');
+    const noload = decided.filter((r) => r.v === 'noload').length;
     phase = 'end';
-    endedAt = performance.now();
+    vid().pause();
     stage.dataset.end = kind;
     el.endStamp.textContent = fail ? '失格' : '合格';
     el.endL1.textContent = fail ? '수험번호 07번, 실격!' : '…제1시험, 통과다.';
-    el.endL2.textContent = fail ? `컨닝 ${mdl.strikes}회 적발. 같은 조 2명도 함께 실격이다.`
+    el.endL2.textContent = fail ? `컨닝 ${mdl.strikes}회 적발. 뇌파는 거짓말을 못 한다.`
       : mdl.strikes ? `적발 ${mdl.strikes}회. 아슬아슬했다, 07번.` : '적발 0회. 끝까지 제 머리로 풀었다.';
-    el.endStats.textContent = `판독한 창 ${mdl.verdicts.length}개 · 인지부하 없음 ${noload}개 · 적발 ${mdl.strikes}회`;
+    el.endStats.textContent = `판독한 문제 ${decided.length}개 · 인지부하 없음 ${noload}개 · 적발 ${mdl.strikes}회`;
     say(fail ? '07번, 실격!' : '…통과다.');
     tell(fail ? `컨닝 ${mdl.strikes}회 적발. 수험번호 07번, 실격.` : '제1시험 종료. 수험번호 07번, 통과.');
     render();
@@ -508,175 +614,96 @@
     animate(el.endL1, [{ transform: 'translateX(-90px)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 260, delay: 1800, ...back });
     if (fail) cue(1800, () => sfx.taiko(.7, 0));
     animate(el.endL2, [{ opacity: 0 }, { opacity: 1 }], { duration: 400, delay: 2500, ...back });
-
-    if (fail) {         // 같은 조도 함께 실격
-      [el.mate1, el.mate2].forEach((mate, i) => {
-        const at = 3200 + i * 320;
-        animate(mate, [{ opacity: 0, transform: 'translateY(18px)' }, { opacity: 1, transform: 'none' }], { duration: 220, delay: at - 250, ...back });
-        animate($('i', mate), [{ transform: 'rotate(-30deg) scale(3)', opacity: 0 }, { transform: 'rotate(-14deg) scale(1)', opacity: 1 }],
-          { duration: 160, delay: at, easing: 'cubic-bezier(.3,1.4,.5,1)', ...back });
-        cue(at, () => sfx.thunk());
-      });
-    }
-    const tail = fail ? 4000 : 3100;
-    animate(el.endStats, [{ opacity: 0 }, { opacity: .8 }], { duration: 400, delay: tail, ...back });
-    animate(el.endAgain, [{ opacity: 0 }, { opacity: 1 }], { duration: 400, delay: tail + 300, ...back });
-    return wait(tail + 700);
+    animate(el.endStats, [{ opacity: 0 }, { opacity: .8 }], { duration: 400, delay: 3100, ...back });
+    animate(el.endAgain, [{ opacity: 0 }, { opacity: 1 }], { duration: 400, delay: 3400, ...back });
+    return wait(3800);
   }
 
   async function exam(my) {
+    const v = vid(), trials = clip().trials;
     try {
-      while (my === run) {
-        beginWindow();
-        await playWindow();
-        const rec = Engine.step(mdl, readNoLoad());
-        showVerdict(rec);
-        await playVerdict(rec);
+      await playVideo(v);
+      for (let i = 0; i < trials.length; i++) {
+        const tr = trials[i];
+        await untilVideo(v, tr.verdict);
+        if (!tr.label) {                // 뇌파 품질 때문에 판독기가 판정을 보류한 문제
+          marks[i] = 'skip';
+          tell(`문제 ${tr.n} · 뇌파 품질이 나빠 판정을 보류했다.`);
+          render();
+          continue;
+        }
+        const rec = Engine.step(mdl, tr.label === 'D');
+        marks[i] = rec;
+        showVerdict(rec, tr);
+        await playVerdict(rec, i);
         if (rec.caught) {
+          v.pause();                    // 적발 연출 동안 영상과 뇌파가 멈춘다
           await playCatch();
           if (Engine.failed(mdl)) { await playEnd('fail'); return; }
+          if (my !== run) return;
+          phase = 'exam';
+          render();
+          await playVideo(v);
         }
-        if (Engine.done(mdl)) { await playEnd('pass'); return; }
       }
+      await wait(1600);
+      await playEnd('pass');
     } catch (err) {
-      if (!err || err.name !== 'AbortError') throw err;       // "처음으로"나 재시작으로 취소된 흐름은 조용히 끝낸다
+      if (!err || err.name !== 'AbortError') throw err;       // "처음으로"나 토글로 취소된 흐름은 조용히 끝낸다
     }
   }
 
-  function startExam() {
-    stopAll();
+  function resetRun() {
+    mdl = Engine.initial(cfg.N, cfg.M, S ? clip().trials.length : 4);
+    marks = [];
+    cur = -1;
     delete stage.dataset.end;
-    script = cfg.mode === 'manual' ? null : Engine.script(cfg.mode, cfg.N, cfg.M);
-    mdl = Engine.initial(cfg.N, cfg.M, script ? script.length : MANUAL_TOTAL);
-    glasses = false;
-    startedAt = performance.now();
-    endedAt = 0;
-    eeg.marks.length = 0;
-    el.ringMark.textContent = '';
+    el.vstamp.className = 'vstamp';
+  }
+
+  function startExam() {
+    if (!S) return;
+    stopAll();
+    resetRun();
+    phase = 'exam';
+    debugT = null;
+    vid().currentTime = 0;
     say('시작.');
-    tell('시험 시작. 뇌파 판독기가 창마다 지켜본다.');
+    tell(clipKey === 'C' ? '시험 시작. 수험자는 행렬식을 머릿속으로 계산해 답을 고른다.'
+      : '시험 시작. 수험자는 AI 안경이 불러 주는 정답을 듣고 고른다.');
     sfx.start();
+    render();
     exam(run);
   }
 
   function toTitle() {
     stopAll();
-    delete stage.dataset.end;
-    script = null;
-    mdl = Engine.initial(cfg.N, cfg.M, MANUAL_TOTAL);
+    resetRun();
     phase = 'title';
-    glasses = false;
-    problem = null;
-    startedAt = 0;
-    eeg.winT = null;
-    eeg.marks.length = 0;
-    el.ringMark.textContent = '';
-    el.vtext.dataset.v = 'idle';
-    el.vtext.textContent = '대기';
+    debugT = null;
+    Object.values(videos).forEach((v) => { v.currentTime = 0; });
     say('…');
-    tell('시험관이 교실에 들어섰다.');
+    tell(S ? '시험관이 교실에 들어섰다.' : '세션 파일이 없다. demo/tools/build_session.py 를 먼저 실행한다.');
     render();
   }
 
-  /* ================= 가짜 뇌파 =================
-     앱의 데모 기록과 같은 생각: 푸는 중에는 전두 세타가, 한가할 때는 후방 알파가 커진다. */
-  const CH = ['Fz', 'C3', 'Cz', 'C4', 'Pz', 'PO7', 'Oz', 'PO8'];
-  const TH_W = [1, .6, .8, .6, .5, .3, .3, .3];
-  const AL_W = [.3, .4, .4, .4, .8, 1, 1, 1];
-  const FS = 100, SPAN = 6, NS = FS * SPAN;
-  const eeg = {
-    buf: CH.map(() => new Float32Array(NS)), head: 0, t: 0, gTh: .6, gAl: .6,
-    ph: CH.map(() => [Math.random() * 6.283, Math.random() * 6.283, Math.random() * 6.283]),
-    lp: new Float32Array(CH.length), marks: [], winT: null, ctx: null, w: 0, h: 0,
-  };
-
-  function simulate(sec) {
-    if (sec - eeg.t > SPAN) eeg.t = sec - SPAN;       // 처음 열었거나 탭이 쉬었다 돌아온 경우
-    const solving = phase === 'exam' || phase === 'catch';
-    const toTh = solving ? (glasses ? .25 : 1) : .55, toAl = solving ? (glasses ? 1 : .3) : .55;
-    while (eeg.t < sec) {
-      eeg.gTh += (toTh - eeg.gTh) * .03;
-      eeg.gAl += (toAl - eeg.gAl) * .03;
-      for (let c = 0; c < CH.length; c++) {
-        const p = eeg.ph[c], w = 6.283 * eeg.t;
-        const theta = Math.sin(w * (5.6 + c * .07) + p[0]) + .5 * Math.sin(w * (6.9 - c * .05) + p[1]);
-        const alpha = Math.sin(w * (9.8 + c * .09) + p[2]) + .4 * Math.sin(w * (11.1 - c * .06) + p[0] * 1.7);
-        eeg.lp[c] += (Math.random() * 2 - 1 - eeg.lp[c]) * .25;
-        eeg.buf[c][eeg.head] = TH_W[c] * eeg.gTh * theta * .55 + AL_W[c] * eeg.gAl * alpha * .6 + eeg.lp[c] * .5;
-      }
-      eeg.head = (eeg.head + 1) % NS;
-      eeg.t += 1 / FS;
-    }
+  // C/D 토글. 시작 화면에서는 고르기만 하고, 시험 중이나 결과 화면에서는 그 구간을 처음부터 다시 재생한다.
+  function setClip(key) {
+    if (!S || !S.clips[key]) return;
+    if (key === clipKey && phase === 'title') return;
+    const was = phase;
+    stopAll();
+    clipKey = key;
+    sfx.click();
+    if (was === 'title') { resetRun(); render(); } else startExam();
   }
 
-  function drawEEG() {
-    const c = eeg.ctx, w = eeg.w, h = eeg.h;
-    if (!c) return;
-    const L = 96, R = w - 12, pw = R - L, rowH = h / CH.length;
-    const xOf = (t) => R - (eeg.t - t) / SPAN * pw;
-    c.clearRect(0, 0, w, h);
-
-    if (eeg.winT !== null && phase === 'exam') {       // 지금 판독 중인 창
-      const x0 = Math.max(L, xOf(eeg.winT));
-      c.fillStyle = 'rgba(99, 223, 199, .1)';
-      c.fillRect(x0, 0, R - x0, h);
-    }
-
-    eeg.marks = eeg.marks.filter((m) => eeg.t - m.t < SPAN);       // 지난 창의 경계와 판정
-    c.font = '700 30px "Yuji Boku", serif';
-    c.textAlign = 'right';
-    c.textBaseline = 'top';
-    c.lineWidth = 2;
-    for (const m of eeg.marks) {
-      const x = xOf(m.t), color = m.v === 'load' ? 'rgba(99, 223, 199, .75)' : 'rgba(255, 122, 92, .95)';
-      c.strokeStyle = color;
-      c.setLineDash([8, 8]);
-      c.beginPath();
-      c.moveTo(x, 0);
-      c.lineTo(x, h);
-      c.stroke();
-      c.fillStyle = color;
-      c.fillText(m.v === 'load' ? '○' : '✕', x - 8, 6);
-    }
-    c.setLineDash([]);
-
-    c.lineWidth = 2.4;
-    c.lineJoin = 'round';
-    c.font = '600 24px "Noto Sans KR", sans-serif';
-    c.textAlign = 'left';
-    c.textBaseline = 'middle';
-    for (let i = 0; i < CH.length; i++) {
-      const y0 = rowH * (i + .5), buf = eeg.buf[i];
-      c.fillStyle = '#9dafbf';
-      c.fillText(CH[i], 16, y0);
-      c.strokeStyle = '#63dfc7';
-      c.beginPath();
-      for (let k = 0; k < NS; k++) {
-        const x = L + k / (NS - 1) * pw, y = y0 - buf[(eeg.head + k) % NS] * rowH * .3;
-        if (k) c.lineTo(x, y); else c.moveTo(x, y);
-      }
-      c.stroke();
-    }
-    el.barTheta.style.width = Math.round(eeg.gTh * 100) + '%';
-    el.barAlpha.style.width = Math.round(eeg.gAl * 100) + '%';
-  }
-
-  function frame(now) {
+  function frame() {
     requestAnimationFrame(frame);
-    simulate(now / 1000);
-    drawEEG();
-
-    // 시험지의 풀이는 창이 진행되는 만큼 한 줄씩 나타난다
-    let p = 0;
-    if (winAnim && winAnim.effect) {
-      const timing = winAnim.effect.getComputedTiming().progress;
-      p = timing === null ? (winAnim.playState === 'finished' ? 1 : 0) : timing;
-    }
-    el.work.forEach((line, i) => line.classList.toggle('on', phase === 'exam' ? p > .18 + i * .26 : phase !== 'title'));
-
-    const t = startedAt ? Math.max(0, ((endedAt || now) - startedAt) / 1000) : 0;
-    const text = String(Math.floor(t / 60)).padStart(2, '0') + ':' + String(Math.floor(t % 60)).padStart(2, '0');
-    if (el.hudTime.textContent !== text) el.hudTime.textContent = text;
+    if (!S) return;
+    const t = debugT !== null ? debugT : vid().currentTime;
+    sync(t);
+    drawEEG(t);
   }
 
   /* ================= 스틸 이미지 =================
@@ -698,28 +725,23 @@
   }
 
   /* ================= 입력 ================= */
-  function setMode(mode) {
-    if (!MODES[mode]) return;
-    cfg.mode = mode;
-    if (phase === 'title') render(); else startExam();
-  }
-  function bump(key, dir) {
-    const list = STEPS[key];
-    const i = Math.max(0, list.indexOf(cfg[key]));
-    const next = list[Math.min(list.length - 1, Math.max(0, i + dir))];
-    if (next === cfg[key]) return;
-    cfg[key] = next;
-    if (key !== 'N' && key !== 'M') { render(); return; }         // 창 길이와 정확도는 다음 창부터 적용
-    if (phase === 'title') { mdl = Engine.initial(cfg.N, cfg.M, MANUAL_TOTAL); render(); } else startExam();
-  }
-  function toggleGlasses() {
-    if (phase !== 'exam' && phase !== 'catch') return;
-    if (cfg.mode !== 'manual') { tell('대본을 재생하는 중에는 안경을 직접 켜고 끌 수 없다. 1을 누르면 수동 조작으로 바뀐다.'); return; }
-    glasses = !glasses;
-    sfx.click();
+  // 1배속/2배속. 판정·시험지·뇌파는 영상 시각을 따르므로 함께 빨라지고, 적발·결과 연출은 원래 속도 그대로다.
+  // 재생 중에 바꿔도 멈추지 않고 그 자리에서 속도만 바뀐다. 고른 값은 다음에 열 때도 쓴다.
+  function setSpeed(next) {
+    rate = next === 2 ? 2 : 1;
+    Object.values(videos).forEach((v) => { v.defaultPlaybackRate = rate; v.playbackRate = rate; });
+    try { localStorage.setItem(SPEED_KEY, String(rate)); } catch (err) { /* 저장이 막힌 브라우저에서는 이번에만 쓴다 */ }
     render();
   }
-  function toggleMute() { muted = !muted; sfx.mute(muted); render(); }
+  function storedRate() {
+    try { return localStorage.getItem(SPEED_KEY) === '2' ? 2 : 1; } catch (err) { return 1; }
+  }
+  function toggleMute() {
+    muted = !muted;
+    sfx.mute(muted);
+    Object.values(videos).forEach((v) => { v.muted = muted; });
+    render();
+  }
   function toggleFull() {
     if (document.fullscreenElement) document.exitFullscreen();
     else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
@@ -731,12 +753,16 @@
     if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
     sfx.unlock();
     switch (e.code) {
-      case 'Space': e.preventDefault(); toggleGlasses(); break;
+      case 'Space': e.preventDefault(); setClip(clipKey === 'C' ? 'D' : 'C'); break;
+      case 'KeyC': setClip('C'); break;
+      case 'KeyD': setClip('D'); break;
+      case 'KeyS': setSpeed(rate === 2 ? 1 : 2); sfx.click(); break;
+      case 'Digit1': case 'Numpad1': setSpeed(1); break;
+      case 'Digit2': case 'Numpad2': setSpeed(2); break;
       case 'Enter': case 'NumpadEnter': e.preventDefault(); if (phase === 'title' || phase === 'end') startExam(); break;
       case 'KeyR': toTitle(); break;
       case 'KeyM': toggleMute(); break;
       case 'KeyF': toggleFull(); break;
-      case 'Digit1': case 'Digit2': case 'Digit3': case 'Digit4': setMode(MODE_KEYS[+e.code.slice(5) - 1]); break;
       default:
     }
   });
@@ -750,63 +776,78 @@
     else if (btn.id === 'btnReset') toTitle();
     else if (btn.id === 'btnMute') toggleMute();
     else if (btn.id === 'btnFull') toggleFull();
-    else if (btn.id === 'glassesBtn') toggleGlasses();
-    else if (btn.dataset.mode) setMode(btn.dataset.mode);
-    else if (btn.dataset.d) bump(btn.parentNode.dataset.key, +btn.dataset.d);
+    else if (btn.hasAttribute('data-speed-toggle')) { setSpeed(rate === 2 ? 1 : 2); sfx.click(); }
+    else if (btn.dataset.clip) setClip(btn.dataset.clip);
   });
   el.end.addEventListener('click', () => { if (phase === 'end') { sfx.unlock(); startExam(); } });
   window.addEventListener('resize', fit);
   ['dragover', 'drop'].forEach((type) => window.addEventListener(type, (e) => e.preventDefault()));      // 파일을 떨어뜨려도 페이지가 바뀌지 않게
 
   /* ================= 확인용 정지 화면 ================= */
-  function debugScene() {
+  function seekVideo(v, t) {
+    return Promise.race([
+      new Promise((resolve) => { v.addEventListener('seeked', resolve, { once: true }); v.currentTime = t; }),
+      new Promise((resolve) => { setTimeout(resolve, 4000); }),
+    ]);
+  }
+
+  async function debugScene() {
+    if (SCENE === 'title' || !S) return;
     const seek = num('t', null);
-    if (SCENE === 'title') return;
     stopAll();
-    if (!qs.has('src')) cfg.mode = SCENE === 'passed' ? 'sneaky' : 'blatant';
-    script = Engine.script(cfg.mode, cfg.N, cfg.M) || Engine.script('blatant', cfg.N, cfg.M);
-    mdl = Engine.initial(cfg.N, cfg.M, script.length);
-    startedAt = performance.now() - 47000;
-    const feed = (bits, settleLast) => {
+    if (!qs.has('clip')) clipKey = SCENE === 'passed' ? 'C' : 'D';
+    resetRun();
+    Object.values(videos).forEach((v) => { v.muted = true; });
+    const trials = clip().trials;
+    const feed = (n, settleLast) => {
       let last = null;
-      for (let i = 0; i < bits.length; i++) {
-        last = Engine.step(mdl, bits[i] === '1');
-        if (last.caught && (settleLast || i < bits.length - 1)) Engine.settle(mdl);
+      for (let i = 0; i < n; i++) {
+        last = Engine.step(mdl, trials[i].label === 'D');
+        marks[i] = last;
+        if (last.caught && (settleLast || i < n - 1)) Engine.settle(mdl);
       }
       return last;
     };
-    if (SCENE === 'exam') {             // 한 번 적발된 뒤 다시 의심이 쌓이는 중
-      feed(script.slice(0, 2 + cfg.N * 2 - 1), true);
-      beginWindow();
-      playWindow();
-      seekAll(seek === null ? cfg.winSec * 620 : seek);
-    } else if (SCENE === 'caught') {    // 두 번째 적발의 순간
-      const rec = feed(script.slice(0, 2 + cfg.N * 2), false);
-      problem = makeProblem();
-      glasses = true;
-      phase = 'exam';
-      showVerdict(rec);
+    phase = 'exam';
+    if (SCENE === 'exam') {             // 2번 문제의 선택지가 뜬 뒤, 판정 직전
+      feed(1, true);
+      debugT = trials[1].verdict - .5;
+      await seekVideo(vid(), debugT);
+      render();
+    } else if (SCENE === 'caught') {    // 2번 문제에서 적발되는 순간
+      const rec = feed(2, false);
+      debugT = trials[1].verdict + .05;
+      await seekVideo(vid(), debugT);
+      showVerdict(rec, trials[1]);
       playCatch();
       seekAll(seek === null ? 1500 : seek);
     } else if (SCENE === 'failed' || SCENE === 'passed') {
-      feed(script, true);
-      problem = makeProblem();
-      glasses = SCENE === 'failed';
+      feed(trials.length, true);
+      debugT = trials[trials.length - 1].verdict + .1;
+      await seekVideo(vid(), debugT);
       playEnd(SCENE === 'failed' ? 'fail' : 'pass');
       seekAll(seek === null ? 60000 : seek);
     }
   }
 
   /* ================= 시작 ================= */
-  for (let i = 0; i < GRID; i++) el.grid.appendChild(document.createElement('span'));
+  if (S) {
+    Object.values(S.clips).forEach((c) => { c.eeg.rows = c.eeg.data.map(decode); });
+    Object.entries(videos).forEach(([key, v]) => { v.src = S.clips[key].video; });
+    const [right, total] = S.meta.heldout['1209'];
+    el.model.textContent = `판독기: 선택지 전후 뇌파 3가지 특징 → 로지스틱 회귀 · 이 블록은 학습에 쓰지 않았다 (${right}/${total} 적중)`;
+  } else {
+    stage.classList.add('no-session');
+  }
+  el.credit.textContent = CREDIT;
   fit();
-  eeg.w = el.canvas.width = Math.max(2, el.canvas.clientWidth * 2);
-  eeg.h = el.canvas.height = Math.max(2, el.canvas.clientHeight * 2);
-  eeg.ctx = el.canvas.getContext('2d');
-  eeg.t = performance.now() / 1000 - SPAN;      // 열자마자 스트립이 꽉 차 보이도록 지난 6초를 미리 만든다
+  view.w = el.canvas.width = Math.max(2, el.canvas.clientWidth * 2);
+  view.h = el.canvas.height = Math.max(2, el.canvas.clientHeight * 2);
+  view.ctx = el.canvas.getContext('2d');
   toTitle();
+  setSpeed(rate);
   loadArt();
   if (DEBUG) debugScene();
-  else if (qs.has('auto')) startExam();       // ?src=blatant&auto 처럼 열면 시작 화면 없이 바로 재생한다
+  else if (qs.has('auto')) startExam();       // ?clip=D&auto 처럼 열면 시작 화면 없이 바로 재생한다
   requestAnimationFrame(frame);
 })();

@@ -202,16 +202,35 @@ def export_audio(folder, clips, origin, end, bank):
     return path
 
 
-def add_review_audio(video_path, audio_path):
+def add_review_audio(video_path, audio_path, *, cancel):
     from imageio_ffmpeg import get_ffmpeg_exe
 
     temporary = video_path.with_name('.review-audio.mp4')
+    command = [get_ffmpeg_exe(), '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
+               '-i', str(video_path), '-i', str(audio_path), '-map', '0:v:0', '-map', '1:a:0',
+               '-c:v', 'copy', '-c:a', 'aac', '-movflags', 'faststart', str(temporary)]
     try:
-        subprocess.run([get_ffmpeg_exe(), '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
-                        '-i', str(video_path), '-i', str(audio_path), '-map', '0:v:0', '-map', '1:a:0',
-                        '-c:v', 'copy', '-c:a', 'aac', '-movflags', 'faststart', str(temporary)],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        if cancel.is_set():
+            return False
+        with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as process:
+            while not cancel.is_set():
+                try:
+                    _, error = process.communicate(timeout=.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if cancel.is_set():
+                process.terminate()
+                try:
+                    process.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                return False
+            if process.returncode:
+                raise RuntimeError(error.decode(errors='replace').strip() or f'FFmpeg exited with code {process.returncode}.')
         temporary.replace(video_path)
+        return True
     finally:
         temporary.unlink(missing_ok=True)

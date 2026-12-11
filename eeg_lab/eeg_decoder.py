@@ -2,6 +2,7 @@
 
 import csv
 import json
+import math
 from collections import Counter
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
@@ -118,10 +119,21 @@ class FourSession:
     segments: dict[int, FourSegment]
     manifest: dict[tuple[str, int, int], FourWindow]
 
-    def covers_test(self, comparison):
-        return all(segment in self.segments and self.segments[segment].complete
-                   for segment, cond in enumerate(''.join(self.orders), 1)
-                   if segment > 16 and cond in comparison)
+    @property
+    def blocks_per_split(self):
+        return len(self.orders) // 2
+
+    @property
+    def permutation_count(self):
+        return math.perm(len(four.ORDERS), self.blocks_per_split)
+
+    def test_slots(self, comparison=None):
+        first = self.blocks_per_split * len(four.LABELS) + 1
+        return tuple(slot for slot, cond in enumerate(''.join(self.orders[self.blocks_per_split:]), first)
+                     if comparison is None or cond in comparison)
+
+    def covers_test(self, comparison=None):
+        return all(slot in self.segments and self.segments[slot].complete for slot in self.test_slots(comparison))
 
 
 def select_comparison(recording, comparison):
@@ -136,7 +148,10 @@ def load_four_recording(eeg_path, interval_path, samples, bad, metadata):
     window, trial_seconds = float(metadata['L']), int(metadata['T'])
     four.check_timing(window, trial_seconds)
     orders = tuple(metadata['block_orders'])
-    if len(orders) != 8 or set(orders[:4]) != set(four.ORDERS) or set(orders[4:]) != set(four.ORDERS):
+    blocks_per_split = len(orders) // 2
+    if (len(orders) not in four.RECORDED_BLOCK_COUNTS or any(order not in four.ORDERS for order in orders)
+            or len(set(orders[:blocks_per_split])) != blocks_per_split
+            or len(set(orders[blocks_per_split:])) != blocks_per_split):
         raise ValueError('Invalid four-condition block assignment.')
     fs = int(metadata.get('sampling_hz', FS))
     if fs != FS:
@@ -149,7 +164,8 @@ def load_four_recording(eeg_path, interval_path, samples, bad, metadata):
                 segment = FourSegment(int(row['segment']), int(row['block']), row['cond'], int(row['start_sample']),
                                       int(row['end_sample']), int(row['cue_sample']), row['complete'] == '1')
                 if (segment.id in segments or not 1 <= segment.id <= len(slots) or segment.cond != slots[segment.id - 1]
-                        or segment.block != (segment.id - 1) // 4 + 1 or four.split_for(segment.block) != row['split']
+                        or segment.block != (segment.id - 1) // 4 + 1
+                        or four.split_for(segment.block, blocks_per_split) != row['split']
                         or not 0 <= segment.cue <= segment.start < segment.end <= len(samples)):
                     raise ValueError('Invalid four-condition EEG segment or split.')
                 segments[segment.id] = segment
@@ -167,7 +183,8 @@ def load_four_recording(eeg_path, interval_path, samples, bad, metadata):
             key = comparison, slot, trial
             if (key in manifest or comparison not in four.COMPARISONS or not 1 <= slot <= len(slots)
                     or row['cond'] != slots[slot - 1] or row['cond'] not in comparison
-                    or int(row['block']) != (slot - 1) // 4 + 1 or row['split'] != four.split_for(int(row['block']))
+                    or int(row['block']) != (slot - 1) // 4 + 1
+                    or row['split'] != four.split_for(int(row['block']), blocks_per_split)
                     or float(row['L']) != window):
                 raise ValueError('Invalid four-condition window manifest.')
             offsets = four.window_offsets(comparison, trial_seconds)
@@ -182,7 +199,7 @@ def load_four_recording(eeg_path, interval_path, samples, bad, metadata):
                                   or end - start != round(window * fs)):
                 raise ValueError('A valid manifest window falls outside its recording or has the wrong length.')
             manifest[key] = FourWindow(start, end, reason)
-    expected = 24 * (four.CONDITION_SECONDS // trial_seconds) * 2
+    expected = len(orders) * len(four.COMPARISONS) * 2 * (four.CONDITION_SECONDS // trial_seconds)
     if len(manifest) != expected:
         raise ValueError('The four-condition window manifest is missing planned rows.')
     session = FourSession(eeg_path.parent, window, trial_seconds, orders, segments, manifest)
@@ -507,10 +524,11 @@ def extract_four_windows(recording, settings, *, final=False, all_slots=False):
     offsets = four.window_offsets(comparison, session.trial_seconds)
     features, labels, blocks, starts, spectra, slots, exclusions = [], [], [], [], [], [], []
     rejects = np.zeros(2, dtype=int)
+    test_slots = set(session.test_slots())
     for slot, cond in enumerate(''.join(session.orders), 1):
         block = (slot - 1) // 4 + 1
         chosen = cond in classes
-        if (block in four.TEST_BLOCKS) != final or not (chosen or all_slots):
+        if (slot in test_slots) != final or not (chosen or all_slots):
             continue
         label = classes.index(cond) if chosen else -1
         segment = session.segments.get(slot)
@@ -587,16 +605,15 @@ def final_pair(all_windows):
 
 def test_randomization(recording, windows, predicted, observed):
     session = recording.four_session
-    if not all(slot in session.segments and session.segments[slot].complete for slot in range(17, 33)):
-        return None
-    if set(windows.segments.tolist()) != set(range(17, 33)):
+    test_slots = session.test_slots()
+    if not session.covers_test() or set(windows.segments.tolist()) != set(test_slots):
         return None
     classes = recording.comparison.split('–')
     scores = []
-    for alternative in permutations(four.ORDERS):
+    for alternative in permutations(four.ORDERS, session.blocks_per_split):
         conds = ''.join(alternative)
-        labels = np.asarray([classes.index(conds[slot - 17]) if conds[slot - 17] in classes else -1
-                             for slot in windows.segments])
+        mapping = {slot: classes.index(cond) if cond in classes else -1 for slot, cond in zip(test_slots, conds)}
+        labels = np.asarray([mapping[slot] for slot in windows.segments])
         use = labels >= 0
         cm = confusion_matrix(labels[use], predicted[use], labels=[0, 1])
         scores.append(np.mean(cm.diagonal() / cm.sum(axis=1)))
@@ -660,9 +677,9 @@ def decoder(settings):
 
 def validate_model(recording, settings, training):
     if recording.four_session:
-        expected = set(four.TRAIN_BLOCKS)
+        expected = set(range(1, recording.four_session.blocks_per_split + 1))
         if any(np.unique(training.labels[training.blocks == block]).size != 2 for block in expected):
-            raise ValueError('Each of the four training blocks needs a usable window from both conditions.')
+            raise ValueError(f'Each of the {len(expected)} training blocks needs a usable window from both conditions.')
     else:
         expected = {interval.block for interval in recording.intervals} - {recording.test_block}
     if len(expected) < 2:
@@ -718,7 +735,9 @@ def write_four_result(recording, settings, model, training, test, predicted, sco
                   exclusions={'train': training.exclusions, 'test': test.exclusions},
                   accuracy=float(np.trace(cm) / cm.sum()), balanced_accuracy=float(recall.mean()),
                   recall=recall.tolist(), confusion_matrix=cm.tolist(), kept_by_condition=counts.tolist(),
-                  permutation_p=p_value, permutation_design='24 complete test schedule assignments under a global sharp null',
+                  permutation_p=p_value,
+                  permutation_design=(f'{recording.four_session.permutation_count} complete test schedule '
+                                      'assignments under a global sharp null'),
                   feature_order=[f'{channel} {band}' for channel in recording.channels for band in ('theta', 'alpha')],
                   lda_weights=lda.coef_[0].tolist(), lda_intercept=float(lda.intercept_[0]),
                   training_mean=scaler.mean_.tolist(), training_scale=scaler.scale_.tolist())
@@ -1224,19 +1243,21 @@ class DecoderPanel(QtWidgets.QWidget):
         settings, training = self.training
         recording = self.recording
         p_value = None
+        session = recording.four_session
         try:
-            if recording.four_session:
+            if session:
                 self.freeze_four_settings(settings)
                 evaluation = extract_four_windows(recording, settings, final=True, all_slots=True)
                 test = final_pair(evaluation)
-                if np.unique(test.segments).size != 8:
-                    raise ValueError('Final evaluation needs at least one usable window in each of the eight test intervals.')
+                required = len(session.test_slots(recording.comparison))
+                if np.unique(test.segments).size != required:
+                    raise ValueError(f'Final evaluation needs at least one usable window in each of the {required} test intervals.')
             else:
                 test = extract_windows(recording, settings, final=True)
             model = decoder(settings).fit(training.features, training.labels)
             predicted = model.predict(test.features)
             scores = model.decision_function(test.features)
-            if recording.four_session:
+            if session:
                 cm = confusion_matrix(test.labels, predicted, labels=[0, 1])
                 balanced = np.mean(cm.diagonal() / cm.sum(axis=1))
                 p_value = test_randomization(recording, evaluation, model.predict(evaluation.features), balanced)
@@ -1244,9 +1265,10 @@ class DecoderPanel(QtWidgets.QWidget):
             self.final.setText(str(exc))
             return
         summary = result_summary(test, predicted, recording.labels)
-        if recording.four_session:
-            summary += (f'\nSchedule randomization p = {p_value:.4f} · global null (24 assignments)' if p_value is not None
-                        else '\nSchedule randomization needs usable windows in all 16 test intervals.')
+        if session:
+            summary += (f'\nSchedule randomization p = {p_value:.4f} · global null ({session.permutation_count} assignments)'
+                        if p_value is not None else
+                        f'\nSchedule randomization needs usable windows in all {len(session.test_slots())} test intervals.')
             try:
                 write_four_result(recording, settings, model, training, test, predicted, scores, p_value)
             except OSError as exc:

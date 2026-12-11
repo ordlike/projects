@@ -18,13 +18,19 @@ COMPARISONS = ('C–D', 'A–B', 'A–C')
 CUE_SECONDS = 4
 CONDITION_SECONDS = 60
 BREAK_SECONDS = 15
-TRAIN_BLOCKS = range(1, 5)
-TEST_BLOCKS = range(5, 9)
+BLOCK_COUNT = 4
+RECORDED_BLOCK_COUNTS = (BLOCK_COUNT, 8)
 INSTRUCTIONS = {
-    'A': '가운데 십자를 편하게 보세요.',
+    'A': '가운데 점을 편하게 보세요.',
     'B': '두 칸 전 숫자와 같으면 1, 다르면 0을 누르세요.',
     'C': '가운데 점을 보면서 암산하세요. 손가락으로 세거나 소리 내지 마세요.\n선지가 나오면 정답 번호를 누르세요.',
-    'D': '가운데 점을 보면서 기다리세요.\n정답이 들리면 그 답에 해당하는 번호를 누르세요.',
+    'D': '가운데 점을 보며 기다리다가,\n정답이 들리면 그 답에 해당하는 번호를 누르세요.',
+}
+MENTAL_INSTRUCTIONS = {
+    'A': INSTRUCTIONS['A'],
+    'B': '두 칸 전 숫자와 같은지 속으로 판단하세요.',
+    'C': '가운데 점을 보면서 암산하세요.\n선지가 나오면 정답을 속으로 고르세요.',
+    'D': '가운데 점을 보며 기다리다가,\n정답이 들리면 해당하는 번호를 속으로 고르세요.',
 }
 EVENT_FIELDS = ('split', 'cond', 'attempt', 'segment', 'problem_id', 'item_set',
                 'a', 'b', 'c', 'd', 'det', 'opt1', 'opt2', 'correct_key', 'status',
@@ -34,7 +40,7 @@ MANIFEST_FIELDS = ('L', 'comparison', 'block', 'split', 'cond', 'segment', 'tria
 SEGMENT_FIELDS = ('block', 'condition', 'start_s', 'end_s', 'split', 'cond', 'segment',
                   'start_sample', 'end_sample', 'cue_sample', 'complete')
 BEHAVIOR_FIELDS = ('cond', 'split', 'planned', 'normal', 'correct', 'wrong', 'no_response',
-                   'tech_error', 'accuracy', 'meets_85_percent', 'hit_rate', 'false_alarm_rate',
+                   'tech_error', 'accuracy', 'hit_rate', 'false_alarm_rate',
                    'median_correct_rt_ms', 'locked_keys', 'early_audio', 'key1_on_1', 'key2_on_1',
                    'key1_on_2', 'key2_on_2', 'd_prime', 'position_bias')
 
@@ -63,6 +69,11 @@ class Protocol:
     difficulty: str
     c_set: str
     d_set: str
+    mental_only: bool = False
+
+    @property
+    def blocks_per_split(self):
+        return len(self.orders) // 2
 
     @property
     def trials(self):
@@ -91,7 +102,8 @@ class Protocol:
                         continue
                     for trial, onset in enumerate(self.window_offsets(comparison), 1):
                         yield {'L': self.window, 'comparison': comparison, 'block': block,
-                               'split': split_for(block), 'cond': cond, 'segment': segment, 'trial': trial,
+                               'split': split_for(block, self.blocks_per_split), 'cond': cond, 'segment': segment,
+                               'trial': trial,
                                'onset_s': onset, 'planned_main_s': offset + onset}
                 offset += CONDITION_SECONDS
 
@@ -145,8 +157,8 @@ def make_condition_run(seed, cond, window, duration, trial_seconds, matrix_trial
     return ConditionRun(cond, window, duration, 0, viewing_distance)
 
 
-def split_for(block):
-    return 'practice' if not block else 'train' if block in TRAIN_BLOCKS else 'test'
+def split_for(block, blocks_per_split):
+    return 'train' if block <= blocks_per_split else 'test'
 
 
 def window_offsets(comparison, trial_seconds):
@@ -238,62 +250,45 @@ def matrix_sets(rng, items, count, used_magnitudes):
     return tuple(sets)
 
 
-def paired_matrices(rng, trials_per_block, difficulty):
+def paired_matrices(rng, trials_per_block, difficulty, blocks_per_split):
     items = difficulty_items(difficulty)
     used_magnitudes = set()
     banks = []
     for _ in range(2):
-        x, y = matrix_sets(rng, items, 4 * trials_per_block, used_magnitudes)
+        x, y = matrix_sets(rng, items, blocks_per_split * trials_per_block, used_magnitudes)
         # The matched answers occur in different blocks to prevent immediate answer recall.
-        shift = rng.randrange(1, 4) * trials_per_block
+        shift = rng.randrange(1, blocks_per_split) * trials_per_block
         y = y[shift:] + y[:shift]
-        for block in range(4):
+        for block in range(blocks_per_split):
             start = block * trials_per_block
             end = start + trials_per_block
             y[start:end] = rng.sample(y[start:end], trials_per_block)
         banks.append((x, y))
-    for _ in range(2):
-        # Practice uses fresh items and isn't part of the matched analysis.
-        x = matrix_sets(rng, items, 2, used_magnitudes)[0]
-        y = matrix_sets(rng, items, 2, used_magnitudes)[1]
-        banks.append((x, y))
     return banks
 
 
-def make_protocol(seed, window, trial_seconds, difficulty, participant_number, viewing_distance):
+def make_protocol(seed, window, trial_seconds, difficulty, participant_number, viewing_distance,
+                  *, mental_only=False):
     check_timing(window, trial_seconds)
     if participant_number < 1:
         raise ValueError('Use a positive participant number for X/Y assignment.')
     if not math.isfinite(viewing_distance) or not 20 <= viewing_distance <= 200:
         raise ValueError('Use a viewing distance between 20 and 200 cm.')
     rng = random.Random(seed)
-    orders = tuple(rng.sample(ORDERS, 4) + rng.sample(ORDERS, 4))
+    blocks_per_split = BLOCK_COUNT // 2
+    orders = tuple(rng.sample(ORDERS, blocks_per_split) + rng.sample(ORDERS, blocks_per_split))
     x, y = (0, 1) if participant_number % 2 else (1, 0)
     n = CONDITION_SECONDS // trial_seconds
-    banks = paired_matrices(rng, n, difficulty)
+    banks = paired_matrices(rng, n, difficulty, blocks_per_split)
     matrices = {}
-    for block in (*TRAIN_BLOCKS, *TEST_BLOCKS):
-        bank = banks[int(block in TEST_BLOCKS)]
-        start = ((block - 1) % 4) * n
+    for block in range(1, BLOCK_COUNT + 1):
+        bank = banks[int(block > blocks_per_split)]
+        start = ((block - 1) % blocks_per_split) * n
         matrices[block, 'C'] = tuple(bank[x][start:start + n])
         matrices[block, 'D'] = tuple(bank[y][start:start + n])
-    for attempt in (1, 2):
-        bank = banks[1 + attempt]
-        matrices[-attempt, 'C'] = tuple(bank[x])
-        matrices[-attempt, 'D'] = tuple(bank[y])
-    digits = {block: n_back(rng, 30, 8) for block in (*TRAIN_BLOCKS, *TEST_BLOCKS)}
-    digits.update({-attempt: n_back(rng, 20, 5) for attempt in (1, 2)})
+    digits = {block: n_back(rng, 30, 8) for block in range(1, BLOCK_COUNT + 1)}
     return Protocol(window, trial_seconds, orders, digits, matrices, viewing_distance, difficulty,
-                    ('X', 'Y')[x], ('X', 'Y')[y])
-
-
-def practice_passed(events, attempt):
-    rows = [row for row in events if row.get('attempt') == attempt]
-    technical = {(row['cond'], row['trial']) for row in rows if row.get('status') == 'tech_error'}
-    correct = {(row['cond'], row['correct_key']) for row in rows if row.get('status') == 'correct' and
-               (row['cond'], row['trial']) not in technical}
-    return ('B', 0) in correct and ('B', 1) in correct and all(
-        any((cond, key) in correct for key in (1, 2)) for cond in 'CD')
+                    ('X', 'Y')[x], ('X', 'Y')[y], mental_only)
 
 
 def summarize_behavior(events, protocol):
@@ -302,14 +297,14 @@ def summarize_behavior(events, protocol):
     if isinstance(protocol, ConditionRun):
         groups = [('recording', protocol.cond)] if protocol.cond != 'A' else []
     else:
-        groups = product(('practice', 'train', 'test'), 'BCD')
+        groups = product(('train', 'test'), 'BCD')
     for split, cond in groups:
         rows = [r for r in events if r.get('cond') == cond and r.get('split') == split]
         outcomes = [r for r in rows if r.get('status') in ('correct', 'wrong', 'no_response', 'tech_error')]
         # A playback failure supersedes a response that was logged before the failure.
         by_trial = {}
         for row in outcomes:
-            trial_id = row['block'], row.get('attempt'), row['trial']
+            trial_id = row['block'], row['trial']
             if trial_id not in by_trial or row['status'] == 'tech_error':
                 by_trial[trial_id] = row
         outcomes = tuple(by_trial.values())
@@ -317,15 +312,12 @@ def summarize_behavior(events, protocol):
                   for status in ('correct', 'wrong', 'no_response', 'tech_error')}
         normal = len(outcomes) - counts['tech_error']
         accuracy = counts['correct'] / normal if normal else None
-        planned = (18 if cond == 'B' else 2) * max((r.get('attempt', 0) for r in rows), default=0)
         if split == 'recording':
             planned = len(protocol.digits) - 2 if cond == 'B' else len(protocol.matrices)
-        elif split != 'practice':
-            planned = 4 * (28 if cond == 'B' else protocol.trials)
+        else:
+            planned = protocol.blocks_per_split * (28 if cond == 'B' else protocol.trials)
         times = [r['rt_ms'] for r in outcomes if r['status'] == 'correct']
         result = dict(cond=cond, split=split, planned=planned, normal=normal, **counts, accuracy=accuracy,
-                      meets_85_percent=(100 * counts['correct'] >= 85 * normal
-                                        if split == 'test' and normal and len(outcomes) == planned else None),
                       median_correct_rt_ms=median(times) if times else None,
                       locked_keys=sum(r.get('status') == 'locked_key' for r in rows),
                       early_audio=sum(bool(r.get('early_audio')) for r in outcomes))

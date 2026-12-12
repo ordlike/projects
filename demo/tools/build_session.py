@@ -16,8 +16,9 @@ at the session clock origin) and EEG samples (a straight-line fit of their host 
 
     python3 demo/tools/build_session.py
 
-Needs NumPy, SciPy and ffmpeg. When scikit-learn is installed the refit uses the classifier's own
-fit_parameters; otherwise SciPy minimises the same objective.
+Needs NumPy, SciPy and ffmpeg. The app's .venv already has NumPy, SciPy and scikit-learn, and
+imageio-ffmpeg supplies ffmpeg when it is not on PATH. When scikit-learn is installed the refit
+uses the classifier's own fit_parameters; otherwise SciPy minimises the same objective.
 """
 
 import argparse
@@ -46,6 +47,14 @@ FS = 250
 STEP = 2                                # 250 Hz -> 125 Hz for display
 UNIT = .1                               # stored EEG resolution, µV
 MISSING = -32768
+
+
+def shown(path):
+    """Path relative to the repository when it is inside it, for progress messages."""
+    try:
+        return path.resolve().relative_to(ROOT)
+    except ValueError:
+        return path
 
 
 def read_rows(path):
@@ -167,9 +176,20 @@ def voice_onsets(path, times):
     return found
 
 
-def cut_clip(destination, video, video_start, audio, audio_start, duration):
+def find_ffmpeg():
+    found = shutil.which('ffmpeg')
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg           # in the app's requirements; ships its own ffmpeg binary
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except (ImportError, RuntimeError):
+        return None
+
+
+def cut_clip(ffmpeg, destination, video, video_start, audio, audio_start, duration):
     subprocess.run([
-        'ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
+        ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
         '-ss', f'{video_start:.3f}', '-i', str(video),
         '-ss', f'{audio_start:.3f}', '-i', str(audio),
         '-t', f'{duration:.3f}', '-map', '0:v:0', '-map', '1:a:0',
@@ -187,8 +207,9 @@ def main():
     parser.add_argument('--classifier', type=Path, default=ROOT / 'cd_final_candidate.zip')
     parser.add_argument('--out', type=Path, default=ROOT / 'demo' / 'session')
     args = parser.parse_args()
-    if not shutil.which('ffmpeg'):
-        sys.exit('ffmpeg is required.')
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        sys.exit('ffmpeg is required: put it on PATH, or run this script with the app\'s .venv Python (imageio-ffmpeg).')
 
     cdc = load_classifier(args.classifier)
     print('Scoring C/D trials of both sessions ...')
@@ -252,7 +273,7 @@ def main():
         name = f'1209_b{BLOCK}_{condition}'
         video_start = float(np.interp(start, frame_host, frame_pts))
         print(f'Cutting {name}.mp4: {duration:.2f} s from camera {video_start:.3f} s, audio {start - origin:.3f} s')
-        cut_clip(args.out / f'{name}.mp4', args.media / 'participant.mp4', video_start,
+        cut_clip(ffmpeg, args.out / f'{name}.mp4', args.media / 'participant.mp4', video_start,
                  args.media / 'task_audio.wav', start - origin, duration)
         if condition == 'D':
             expected = [float(when[n]['audio_start']['host_unix_s']) - origin for n in numbers]
@@ -291,7 +312,7 @@ def main():
     for condition, clip in clips.items():
         print(f'{condition}: ' + '  '.join(f"{t['n']}:{t['label'] or '-'}({t['score']:+.2f}) at {t['verdict']:.2f}s"
                                            if t['score'] is not None else f"{t['n']}:-" for t in clip['trials']))
-    print(f'Wrote {script.relative_to(ROOT)} ({script.stat().st_size // 1024} KB) and two clips in {args.out.relative_to(ROOT)}/')
+    print(f'Wrote {shown(script)} ({script.stat().st_size // 1024} KB) and two clips in {shown(args.out)}/')
 
 
 if __name__ == '__main__':
